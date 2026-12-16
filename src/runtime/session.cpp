@@ -1532,7 +1532,7 @@ void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
   for (const auto& [serial, b] : out.bases)
     if (serial != origin && serial != gauge && b.keyframes > 0)
       room_.ApplySolved(serial, b.worldFromBase, b.positionVariance, b.rotationVariance, b.keyframes, b.rms, b.fresh,
-                          b.devices, b.span);
+                          b.devices, b.span, b.linkedDevices, b.linkedSeconds);
   CollectLogs(nullptr);
 }
 

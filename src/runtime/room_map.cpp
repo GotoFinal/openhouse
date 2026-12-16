@@ -906,7 +906,7 @@ void RoomMap::ApplyOriginSolved(const Eigen::Isometry3d& pose, double pv, int ke
 }
 
 void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double pv, double rv, int keyframes,
-                          double rms, int fresh, int devices, double span) {
+                          double rms, int fresh, int devices, double span, int linkedDevices, int linkedSeconds) {
   constexpr int kMaxEvidence = 100000;
   // 1 mm per axis: what model errors leave, and what keeps a settled room following a
   // base that really shifted a little (a 1 cm shift is half taken in a few minutes).
@@ -930,7 +930,13 @@ void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double
   if (found != room->bases.end() && !found->second.origin && (found->second.relearn || found->second.positionVariance >= 0.01) &&
       keyframes < kMinLocateKeyframes)
     return;
-  if ((found == room->bases.end() || !Claims(*room, serial)) && ClaimedElsewhere(serial)) return;
+  // A station another room has joins this one too once seen with this room's stations for a minute, from more than
+  // one device: one that sees into both rooms. Walking through the doorway a few times isn't that (live: the next
+  // room's three stations joined from 196 keyframes, 0.7 deg and 10-30 cm off).
+  constexpr int kSharedSeconds = 60;
+  if ((found == room->bases.end() || !Claims(*room, serial)) && ClaimedElsewhere(serial) &&
+      (linkedDevices < 2 || linkedSeconds < kSharedSeconds))
+    return;
   if (found != room->bases.end() && !Claims(*room, serial)) {
     if (keyframes < kMinLocateKeyframes) return;
     RoomBase& b = found->second;

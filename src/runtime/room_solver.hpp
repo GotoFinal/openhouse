@@ -56,6 +56,10 @@ struct SolvedBase {
   double rms = 0;  // radians
   int devices = 0;    // distinct devices behind those keyframes
   double span = 0;    // s: longest time one device's keyframes of this base cover
+  // Seen in one keyframe with a base of the room (`known`): the distinct devices, and the most whole seconds of one
+  // device's time with such keyframes. Through bases it's seen with in another room, a base can be in hundreds of
+  // keyframes and be tied to this room by a few doorway views only.
+  int linkedDevices = 0, linkedSeconds = 0;
   // Keyframes that saw this base, and how many of them the fit rejected. A moved base's
   // new keyframes are all rejected (they don't fit its old pose), the others' aren't.
   int seen = 0, rejected = 0;

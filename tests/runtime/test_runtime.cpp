@@ -1299,7 +1299,7 @@ TEST(RoomMap, ADoorwayViewLeavesTheNextRoomsStationsInIt) {
   ASSERT_EQ(room.Active()->id, first);
   room.Observe("dev", 0x11, 0x22, Pose(4, 0.5, -2, 40).inverse(), 1e-5, 1e-6, 1.0);
   EXPECT_EQ(room.Base(0x22), nullptr);
-  room.ApplySolved(0x22, Pose(4, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4);
+  room.ApplySolved(0x22, Pose(4, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4, -1, 3, 200, 2, 8);
   EXPECT_EQ(room.Base(0x22), nullptr);
   testNow += 60;
   room.OnBaseSeen(Config(0x22), {});
@@ -1307,6 +1307,26 @@ TEST(RoomMap, ADoorwayViewLeavesTheNextRoomsStationsInIt) {
   ASSERT_NE(room.Base(0x22), nullptr);
   EXPECT_TRUE(room.Base(0x22)->origin);
   EXPECT_EQ(room.Base(0x11), nullptr);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AStationSeenWithThisRoomsForAMinuteJoinsIt) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto a = WriteTwoRooms();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(a));
+  std::filesystem::remove(a);
+  room.OnBaseSeen(Config(0x11), {});
+  ASSERT_NE(room.Active(), nullptr);
+  const std::string first = room.Active()->id;
+  testNow += 1;
+  room.OnBaseSeen(Config(0x22), {});
+  ASSERT_EQ(room.Active()->id, first);
+  room.ApplySolved(0x22, Pose(4, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4, -1, 3, 200, 1, 90);
+  EXPECT_EQ(room.Base(0x22), nullptr) << "from one device";
+  room.ApplySolved(0x22, Pose(4, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4, -1, 3, 200, 2, 90);
+  ASSERT_NE(room.Base(0x22), nullptr);
+  EXPECT_EQ(room.Active()->id, first);
   RoomMap::SetClockForTest(nullptr);
 }
 
@@ -1662,6 +1682,22 @@ TEST(RoomSolver, RecoversPerturbedBaseFromSimulatedSweeps) {
   EXPECT_GT(out.bases.at(2).positionVariance, 0);
   // The origin never moves.
   EXPECT_TRUE(out.bases.at(1).worldFromBase.isApprox(worldFromA));
+  EXPECT_EQ(out.bases.at(2).linkedDevices, 1);
+  EXPECT_EQ(out.bases.at(2).linkedSeconds, int(in.keyframes.size()));
+  // Keyframes in which B is seen without A don't tie B to the room.
+  RoomSolveInput apart = in;
+  int alone = 0;
+  for (auto& kf : apart.keyframes) {
+    if (static_cast<int>(kf->time) % 2) continue;
+    auto copy = std::make_shared<Keyframe>(*kf);
+    copy->samples.erase(1);
+    kf = copy;
+    ++alone;
+  }
+  const auto outApart = SolveRoom(apart);
+  ASSERT_TRUE(outApart.ok) << outApart.summary;
+  ASSERT_TRUE(outApart.bases.count(2));
+  EXPECT_EQ(outApart.bases.at(2).linkedSeconds, int(in.keyframes.size()) - alone);
 }
 
 }  // namespace

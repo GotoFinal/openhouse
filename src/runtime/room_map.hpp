@@ -150,7 +150,7 @@ class RoomMap {
   // outside both uncertainties three times running is a moved base: taken whole.
   void ApplySolved(uint32_t serial, const Eigen::Isometry3d& worldFromBase, double positionVariance,
                    double rotationVariance, int keyframes, double rms, int fresh = -1, int devices = 2,
-                   double span = 1e9);
+                   double span = 1e9, int linkedDevices = 0, int linkedSeconds = 0);
   // A better tilt for the origin base (e.g. after a device calibrated on it):
   // re-levels the whole room once the variance is clearly lower.
   // Moves bases toward their latest room-solver poses, rate-limited (session time).
