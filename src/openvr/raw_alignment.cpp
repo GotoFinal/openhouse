@@ -17,7 +17,7 @@ bool RawAlignment::LoadText(const std::string& lighthousedb, std::string* error)
   reference_ = {};
   anchor_ = 0; roomId_.clear(); rawFromWorld_.setIdentity();
   levelDecided_ = false; levelFix_.setIdentity();
-  levelNow_ = false;
+  levelRoom_.clear(); levelPendingUp_.setZero(); levelConfirmAt_ = -1; levelNow_ = false;
   trimDecided_ = false; trimDegrees_ = 0; trimTime_ = firstTime_ = -1;
   trimTarget_.setIdentity(); trim_.setIdentity(); trimRoom_.clear();
   return reference_.ImportSteamDatabase(lighthousedb, error);
@@ -51,11 +51,38 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
     // Calibrator and the like) count on the anchor staying put: some start over when it
     // turns a few degrees. A level that's grossly off (> 5 deg: a base moved since SteamVR
     // last saw it) is corrected at once, about the anchor.
+    // A room entered later in the session (another room of the same universe, whose stations were
+    // moved since SteamVR saw them) needs its own: once a second look agrees, like a large trim. The
+    // trim alone took 23 deg at 0.5 deg/s, only after the new room's level had settled: two minutes
+    // of a tilted world.
+    const double now = snapshot.hostTime;
+    const Eigen::Vector3d upRaw = levelFix_ * rawFromWorld_.rotation() * Eigen::Vector3d::UnitY();
+    const double offLevel = std::acos(std::clamp(upRaw.y(), -1.0, 1.0));
     if (!levelDecided_) {
       levelDecided_ = true;
-      const Eigen::Vector3d upRaw = rawFromWorld_.rotation() * Eigen::Vector3d::UnitY();
-      if (std::acos(std::clamp(upRaw.y(), -1.0, 1.0)) > kGrossLevelRad)
+      levelRoom_ = snapshot.roomId;
+      if (offLevel > kGrossLevelRad)
         levelFix_ = Eigen::Quaterniond::FromTwoVectors(upRaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    } else if (snapshot.roomId != levelRoom_) {
+      if (offLevel <= kGrossLevelRad) {
+        levelRoom_ = snapshot.roomId;
+        levelPendingUp_.setZero();
+      } else if (now >= levelConfirmAt_) {
+        const bool agrees = levelPendingUp_.norm() > 0 &&
+                            std::acos(std::clamp(levelPendingUp_.dot(upRaw), -1.0, 1.0)) * 57.29577951308232 <= kConfirmAgreeDegrees;
+        if (agrees) {
+          levelFix_ = Eigen::Quaterniond::FromTwoVectors(upRaw, Eigen::Vector3d::UnitY()).toRotationMatrix() * levelFix_;
+          levelRoom_ = snapshot.roomId;
+          levelPendingUp_.setZero();
+          levelFixDegrees_ = offLevel * 57.29577951308232;
+          ++levelFixDecisions_;
+          // The trim is decided again against the corrected frame.
+          trimDecided_ = false; pendingUp_.setZero(); confirmAt_ = -1;
+        } else {
+          levelPendingUp_ = upRaw;
+          levelConfirmAt_ = now + kConfirmSeconds;
+        }
+      }
     }
     const Eigen::Vector3d at = ref->worldFromBase.translation();
     rawFromWorld_.linear() = levelFix_ * rawFromWorld_.rotation();
@@ -71,7 +98,6 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
     // no longer holds (after a reset, the old room, imported from this very universe, had needed none, and the
     // universe's own tilt came back for the rest of the session). Decided again once the new level has
     // settled, gliding from where it is.
-    const double now = snapshot.hostTime;
     if (snapshot.roomId != trimRoom_) {
       if (!trimRoom_.empty()) { trimDecided_ = false; firstTime_ = now; pendingUp_.setZero(); confirmAt_ = -1; }
       trimRoom_ = snapshot.roomId;
@@ -90,6 +116,9 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
       trimDecided_ = snapshot.levelSettled;
       ++trimDecisions_;
       pendingUp_.setZero();
+      // Nothing later turns it back: a gross level still waiting for its second look is dropped.
+      levelRoom_ = snapshot.roomId;
+      levelPendingUp_.setZero();
     } else if (!trimDecided_ && (snapshot.levelSettled || now - firstTime_ > kTrimWaitSeconds) && now >= confirmAt_) {
       const Eigen::Vector3d up = rawFromWorld_.rotation() * Eigen::Vector3d::UnitY();
       const double degrees = std::acos(std::clamp(up.y(), -1.0, 1.0)) * 57.29577951308232;

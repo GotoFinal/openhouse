@@ -15,6 +15,10 @@ class RawAlignment {
   // How far SteamVR's level was off ours (deg), once decided this session; < 0 until then.
   double LevelTrimDegrees() const { return trimDecided_ ? trimDegrees_ : -1; }
   int LevelTrimDecisions() const { return trimDecisions_; }  // one per room this session
+  // How far a room entered later in the session was grossly off SteamVR's level (deg), corrected at once;
+  // < 0 until one was.
+  double LevelFixDegrees() const { return levelFixDecisions_ ? levelFixDegrees_ : -1; }
+  int LevelFixDecisions() const { return levelFixDecisions_; }
   // On the next Update, the frame is turned to our room's level at once and held there (openhouse-level).
   // false: no anchor yet.
   bool LevelNow();
@@ -24,7 +28,12 @@ class RawAlignment {
   Eigen::Isometry3d rawFromWorld_ = Eigen::Isometry3d::Identity();
   std::string roomId_;
   static constexpr double kGrossLevelRad = 5.0 * 0.017453292519943295;
-  bool levelDecided_ = false;  // once per session (Load)
+  bool levelDecided_ = false;  // the session's first room (Load)
+  std::string levelRoom_;      // the room levelFix_ was last decided in
+  Eigen::Vector3d levelPendingUp_ = Eigen::Vector3d::Zero();  // a later room's gross level, waiting for its second look
+  double levelConfirmAt_ = -1;
+  double levelFixDegrees_ = 0;
+  int levelFixDecisions_ = 0;
   bool levelNow_ = false;
   Eigen::Matrix3d levelFix_ = Eigen::Matrix3d::Identity();
   // The rest of the level (under the gross limit), once our room's own level has settled: glided
