@@ -1237,6 +1237,54 @@ TEST(RoomMap, MovesToTheOtherRoomOnceTheFirstRoomsLightIsGone) {
   std::filesystem::remove(a);
 }
 
+// A SteamVR universe holding two rooms, one room's stations 20 deg off their accelerometers in it: they aren't
+// tracked from there. Out of sight of the other room's stations, they start a room of their own, and the two
+// rooms then switch like any stored rooms.
+TEST(RoomMap, StationsTurnedInARoomAreLearnedInAnother) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-turned-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  BaseDynamicState level, turned;
+  level.accelDir = {0.f, 1.f, 0.f};
+  turned.accelDir = {0.f, 0.94f, 0.34f};  // 20 deg
+  {
+    RoomMap room;
+    room.OnBaseSeen(Config(0x11), level);
+    ASSERT_TRUE(room.EstablishOrigin(0x11, {0.0, 0.0}, 1e-6));
+    room.OnBaseSeen(Config(0x22), turned);
+    room.ApplySolved(0x22, Pose(3, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4);
+    ASSERT_NE(room.Base(0x22), nullptr) << "placed by this session's light";
+    ASSERT_TRUE(room.Save(path));
+  }
+  RoomMap room;
+  ASSERT_TRUE(room.Load(path));
+  std::filesystem::remove(path);
+  room.OnBaseSeen(Config(0x11), level);
+  ASSERT_NE(room.Active(), nullptr);
+  const std::string first = room.Active()->id;
+  testNow += 1;
+  room.OnBaseSeen(Config(0x22), turned);
+  EXPECT_EQ(room.Active()->id, first);
+  EXPECT_EQ(room.Base(0x22), nullptr);
+  EXPECT_NE(room.Base(0x11), nullptr);
+  bool said = false;
+  for (const auto& line : room.TakeLogs()) said |= line.find("off its accelerometer") != std::string::npos;
+  EXPECT_TRUE(said);
+  testNow += 60;
+  room.OnBaseSeen(Config(0x22), turned);
+  ASSERT_NE(room.Active(), nullptr);
+  EXPECT_NE(room.Active()->id, first);
+  EXPECT_TRUE(room.Empty());
+  ASSERT_TRUE(room.EstablishOrigin(0x22, TiltFromUp(Eigen::Vector3d(0, 0.94, 0.34).normalized()), 1e-6));
+  const std::string second = room.Active()->id;
+  testNow += 60;
+  room.OnBaseSeen(Config(0x11), level);
+  EXPECT_EQ(room.Active()->id, first);
+  testNow += 60;
+  room.OnBaseSeen(Config(0x22), turned);
+  EXPECT_EQ(room.Active()->id, second);
+  RoomMap::SetClockForTest(nullptr);
+}
+
 // The level being glided in belongs to the room it was learned in, not to the room switched to.
 TEST(RoomMap, SwitchingRoomsDropsTheLevelBeingGlidedIn) {
   RoomMap::SetClockForTest(&TestClock);

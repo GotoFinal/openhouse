@@ -39,6 +39,7 @@ struct RoomBase {
   int farSolves = 0;              // consecutive room solves far off the map (ApplySolved)
   bool solved = false;            // pose owned by the room solver (no filter blending)
   bool relearn = false;           // bumped this session: the next confident solve is taken whole
+  bool placedThisSession = false; // by the light: the room has it there, whatever its accelerometer says
   uint32_t epoch = 0;             // bumps each time the base is re-placed (moved, knocked): devices resync
   int levelSamples = 0;           // origin: device tilt estimates averaged into the room's level (RefineOriginTilt)
 };
@@ -206,9 +207,14 @@ class RoomMap {
  private:
   Room* ActiveRoom() { return active_ < 0 ? nullptr : &rooms_[size_t(active_)]; }
   void Log(std::string text) { logs_.push_back(std::move(text)); }
-  // The origin seen for the first time this session: the room re-levelled from its
-  // accelerometer if the stored level disagrees, the others relearned if it was reset
-  bool LevelOrigin(Room& room, RoomBase& origin, const BaseDynamicState& dynamic);  // true: room stale
+  // The origin seen: the others are suspect if it was power cycled since the room was stored.
+  void CheckOriginReset(Room& room, RoomBase& origin, const BaseDynamicState& dynamic);
+  // Its accelerometer more than kStaleRad off its pose in the room; in degrees, < 0 if not.
+  double TurnedDegrees(const Room& room, uint32_t serial) const;
+  bool Settling(const Room& room, const RoomBase& base) const;
+  // Its origin turned: the room is kept, unused.
+  bool Stale(const Room& room) const;
+  void CreateRoom(const std::string& why);
   // Another room or a new one: the level and glides under way were the previous room's.
   void ResetLevel();
   static void Suspect(RoomBase& base);
@@ -225,9 +231,14 @@ class RoomMap {
   std::map<uint32_t, double> lastSeen_;     // when each base's calibration last came (HostNow())
   std::map<uint32_t, double> lastLight_;    // when each base's sweep last reached a device (HostNow())
   double lightChoiceAt_ = -1;
+  // Has it where it is now: placed this session, Settling, or the room isn't Stale and the base isn't turned in it.
+  // A frozen map claims every base it has.
+  bool Claims(const Room& room, uint32_t serial) const;
   int VisibleIn(const Room& room, double now) const;
-  // Switches to the room containing serial that's most visible, unless the active room has it or is visible.
+  // Switches to the room claiming serial that's most visible, unless the active room claims it or is visible.
   bool SwitchRoomFor(uint32_t serial, double now);
+  // SwitchRoomFor, else a new room when serial is a station no room claims and the active room shows nothing.
+  void ChooseRoomFor(uint32_t serial, double now);
   std::set<uint32_t> conflictedBases_;
   std::map<std::string, double> lastObservation_;
   std::map<uint32_t, Bluetooth> bluetooth_;
