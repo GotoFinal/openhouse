@@ -72,7 +72,8 @@ class DeviceTracker {
   }
   void SetCharging(bool on) { charging_ = on; }
   // Worn or held: not charging, and clearly moved in the last kInUseFor. The room's level comes from these devices
-  // when there are any (RoomMap::RefineOriginTilt).
+  // when there are any (RoomMap::RefineOriginTilt), and the room choice goes by their light only: a tracker left in
+  // another room lies still there.
   bool InUse() const;
   void SetSmoothing(double position, double rotation) {
     smoothPosition_ = std::max(0.0, position);

@@ -268,7 +268,7 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
 
   if (frame.baseSerial) {
     lastFrame_[frame.baseSerial] = frame.syncTime;
-    room_->OnBaseLight(frame.baseSerial);
+    room_->OnBaseLight(frame.baseSerial, id_, InUse());
     std::set<int> sensors;
     for (const auto& s : frame.samples) sensors.insert(s.sensor);
     if (sensors.size() >= 4) {

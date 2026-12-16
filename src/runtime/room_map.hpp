@@ -78,8 +78,9 @@ class RoomMap {
   // A base became visible (OOTX). May switch/create the active room.
   void OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynamic);
   // A base's sweep reached a device (DeviceTracker). May switch the active room: walking from one room
-  // into another, the second is chosen once the first's light is gone, not once its OOTX is.
-  void OnBaseLight(uint32_t serial);
+  // into another, the second is chosen once the first's light is gone, not once its OOTX is. While any
+  // device in use (DeviceTracker::InUse) has light, the room goes by those devices only.
+  void OnBaseLight(uint32_t serial, const std::string& device = {}, bool inUse = false);
   // Base calibrations remembered from earlier sessions / SteamVR.
   const std::map<uint32_t, std::pair<BaseConfig, BaseDynamicState>>& KnownConfigs() const { return configs_; }
   // OOTX frames (data bits) per base, for fast identification.
@@ -231,13 +232,26 @@ class RoomMap {
   std::map<uint32_t, double> lastSeen_;     // when each base's calibration last came (HostNow())
   std::map<uint32_t, double> lastLight_;    // when each base's sweep last reached a device (HostNow())
   double lightChoiceAt_ = -1;
+  struct DeviceLight {
+    bool inUse = false;
+    std::map<uint32_t, double> lastLight;  // HostNow()
+  };
+  std::map<std::string, DeviceLight> deviceLight_;
   // Has it where it is now: placed this session, Settling, or the room isn't Stale and the base isn't turned in it.
   // A frozen map claims every base it has.
   bool Claims(const Room& room, uint32_t serial) const;
   // Another room than the active one claims it: it stays that room's.
   bool ClaimedElsewhere(uint32_t serial) const;
   int VisibleIn(const Room& room, double now) const;
-  // Switches to the room claiming serial that's most visible, unless the active room claims it or is visible.
+  // A device in use has light from some base: the room goes by such devices' votes, not by VisibleIn.
+  bool Voting(double now) const;
+  // Devices in use with light from more bases only room claims than bases only against (if given) claims. A
+  // station both rooms have counts for neither; one only the other room has yet (seeing into both) is outnumbered.
+  int Votes(const Room& room, const Room* against, double now) const;
+  // Voted for, or (no device voting) visible.
+  bool Present(const Room& room, double now) const;
+  // Switches to a room claiming serial: with devices voting, one more of them vote for than for the active
+  // room; else the most visible one, once the active room isn't visible.
   bool SwitchRoomFor(uint32_t serial, double now);
   // SwitchRoomFor, else a new room when serial is a station no room claims and the active room shows nothing.
   void ChooseRoomFor(uint32_t serial, double now);

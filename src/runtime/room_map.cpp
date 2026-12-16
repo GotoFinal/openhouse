@@ -429,10 +429,16 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
   }
 }
 
-void RoomMap::OnBaseLight(uint32_t serial) {
+void RoomMap::OnBaseLight(uint32_t serial, const std::string& device, bool inUse) {
   const double now = HostNow();
   lastLight_[serial] = now;
+  if (!device.empty()) {
+    auto& light = deviceLight_[device];
+    light.inUse = inUse;
+    light.lastLight[serial] = now;
+  }
   if (active_ < 0 || Conflicted(serial) || Claims(rooms_[size_t(active_)], serial)) return;
+  if (!inUse && Voting(now)) return;
   if (now - lightChoiceAt_ < kLightChoiceEvery) return;
   lightChoiceAt_ = now;
   ChooseRoomFor(serial, now);
@@ -497,15 +503,49 @@ int RoomMap::VisibleIn(const Room& room, double now) const {
   }));
 }
 
+bool RoomMap::Voting(double now) const {
+  return std::ranges::any_of(deviceLight_, [&](const auto& entry) {
+    return entry.second.inUse &&
+           std::ranges::any_of(entry.second.lastLight, [&](const auto& light) { return now - light.second < kLightVisibleFor; });
+  });
+}
+
+int RoomMap::Votes(const Room& room, const Room* against, double now) const {
+  return int(std::ranges::count_if(deviceLight_, [&](const auto& entry) {
+    if (!entry.second.inUse) return false;
+    const auto litOnlyIn = [&](const Room& in, const Room* notIn) {
+      return std::ranges::count_if(entry.second.lastLight, [&](const auto& light) {
+        return now - light.second < kLightVisibleFor && Claims(in, light.first) && !(notIn && Claims(*notIn, light.first));
+      });
+    };
+    const auto lit = litOnlyIn(room, against);
+    return lit > 0 && (!against || lit > litOnlyIn(*against, &room));
+  }));
+}
+
+bool RoomMap::Present(const Room& room, double now) const {
+  return Voting(now) ? Votes(room, nullptr, now) > 0 : VisibleIn(room, now) > 0;
+}
+
 bool RoomMap::SwitchRoomFor(uint32_t serial, double now) {
-  if (active_ >= 0 && (Claims(rooms_[size_t(active_)], serial) || VisibleIn(rooms_[size_t(active_)], now) > 0)) return false;
-  int best = -1, bestVisible = 0;
+  const Room* active = Active();
+  if (active && Claims(*active, serial)) return false;
+  const bool voting = Voting(now);
+  if (active && !voting && VisibleIn(*active, now) > 0) return false;
+  int best = -1, bestScore = 0;
   for (size_t i = 0; i < rooms_.size(); ++i) {
-    if (!Claims(rooms_[i], serial)) continue;
-    const int visible = VisibleIn(rooms_[i], now);
-    if (best < 0 || visible > bestVisible || (visible == bestVisible && rooms_[i].updated > rooms_[size_t(best)].updated)) {
+    const Room& room = rooms_[i];
+    if (&room == active || !Claims(room, serial)) continue;
+    int score;
+    if (!voting) {
+      score = VisibleIn(room, now);
+    } else {
+      score = Votes(room, active, now);
+      if (active && score <= Votes(*active, &room, now)) continue;
+    }
+    if (best < 0 || score > bestScore || (score == bestScore && room.updated > rooms_[size_t(best)].updated)) {
       best = int(i);
-      bestVisible = visible;
+      bestScore = score;
     }
   }
   if (best < 0) return false;
@@ -520,7 +560,7 @@ void RoomMap::ChooseRoomFor(uint32_t serial, double now) {
   if (SwitchRoomFor(serial, now)) return;
   const bool known = std::ranges::any_of(rooms_, [&](const Room& room) { return room.bases.contains(serial); });
   if (const Room* room = Active()) {
-    if (Claims(*room, serial) || VisibleIn(*room, now) > 0) return;
+    if (Claims(*room, serial) || Present(*room, now)) return;
     // An empty room (new, or reset) learns the stations seen next; a station new to every room joins the active one.
     if (room->bases.empty() || (!known && !Stale(*room))) return;
   }
@@ -1236,6 +1276,7 @@ void RoomMap::ForgetAll() {
   seenResetCount_.clear();
   lastSeen_.clear();
   lastLight_.clear();
+  deviceLight_.clear();
   lightChoiceAt_ = -1;
   lastObservation_.clear();
   relearned_.clear();

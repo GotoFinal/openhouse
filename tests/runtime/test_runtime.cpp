@@ -1364,6 +1364,88 @@ TEST(RoomMap, AStationSeenWithThisRoomsForAMinuteJoinsIt) {
   RoomMap::SetClockForTest(nullptr);
 }
 
+// A tracker left in the other room, lying still, kept that room's light coming: the room the player walked into
+// was never used.
+TEST(RoomMap, ADeviceNotInUseDoesNotHoldARoom) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto a = WriteTwoRooms();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(a));
+  std::filesystem::remove(a);
+  room.OnBaseSeen(Config(0x11), {});
+  const std::string first = room.Active()->id;
+  testNow += 1;
+  room.OnBaseSeen(Config(0x22), {});
+  for (int i = 0; i < 20; ++i) {
+    testNow += 0.3;
+    room.OnBaseLight(0x11, "left-behind", false);
+    room.OnBaseLight(0x22, "headset", true);
+  }
+  ASSERT_NE(room.Active()->id, first);
+  const std::string second = room.Active()->id;
+  for (int i = 0; i < 20; ++i) {
+    testNow += 0.3;
+    room.OnBaseLight(0x11, "left-behind", false);
+    room.OnBaseLight(0x22, "headset", true);
+  }
+  EXPECT_EQ(room.Active()->id, second);
+  // One hand reaching into the other room doesn't take the room there.
+  for (int i = 0; i < 20; ++i) {
+    testNow += 0.3;
+    room.OnBaseLight(0x11, "left hand", true);
+    room.OnBaseLight(0x22, "headset", true);
+    room.OnBaseLight(0x22, "right hand", true);
+  }
+  EXPECT_EQ(room.Active()->id, second);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// A station seen from both rooms joins the second once seen with it for a while, and then tells the rooms apart
+// for no one: it held whichever room was active.
+TEST(RoomMap, AStationSeenFromBothRoomsHoldsNeither) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto a = WriteTwoRooms();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(a));
+  std::filesystem::remove(a);
+  room.OnBaseSeen(Config(0x11), {});
+  const std::string first = room.Active()->id;
+  room.OnBaseSeen(Config(0x33), {});
+  room.ApplySolved(0x33, Pose(2, 2, 0, 0), 1e-6, 1e-7, 150, 1e-4);
+  ASSERT_NE(room.Base(0x33), nullptr);
+  for (int i = 0; i < 10; ++i) {
+    testNow += 0.3;
+    room.OnBaseLight(0x33, "headset", true);
+    room.OnBaseLight(0x22, "headset", true);
+  }
+  EXPECT_EQ(room.Active()->id, first) << "one station of each room";
+  for (int i = 0; i < 10; ++i) {
+    testNow += 0.3;
+    room.OnBaseLight(0x33, "headset", true);
+    room.OnBaseLight(0x22, "headset", true);
+    room.OnBaseLight(0x22, "right hand", true);
+  }
+  ASSERT_NE(room.Active()->id, first) << "the hand sees only the second room";
+  room.ApplySolved(0x33, Pose(-2, 2, 0, 0), 1e-6, 1e-7, 150, 1e-4, -1, 3, 200, 3, 20);
+  EXPECT_EQ(room.Base(0x33), nullptr) << "seen with this room's station a few times";
+  room.ApplySolved(0x33, Pose(-2, 2, 0, 0), 1e-6, 1e-7, 150, 1e-4, -1, 2, 120, 2, 90);
+  ASSERT_NE(room.Base(0x33), nullptr);
+  const std::string second = room.Active()->id;
+  for (int i = 0; i < 10; ++i) {
+    testNow += 0.3;
+    room.OnBaseLight(0x33, "headset", true);
+    room.OnBaseLight(0x11, "headset", true);
+  }
+  EXPECT_EQ(room.Active()->id, first);
+  for (int i = 0; i < 10; ++i) {
+    testNow += 0.3;
+    room.OnBaseLight(0x33, "headset", true);
+    room.OnBaseLight(0x22, "headset", true);
+  }
+  EXPECT_EQ(room.Active()->id, second);
+  RoomMap::SetClockForTest(nullptr);
+}
+
 // The level being glided in belongs to the room it was learned in, not to the room switched to.
 TEST(RoomMap, SwitchingRoomsDropsTheLevelBeingGlidedIn) {
   RoomMap::SetClockForTest(&TestClock);
