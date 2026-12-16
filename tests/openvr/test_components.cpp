@@ -455,6 +455,62 @@ TEST(RawAlignment, AnotherRoomGrosslyOffIsLevelledOnceASecondLookAgrees) {
   EXPECT_NEAR(alignment.LevelTrimDegrees(), 0.0, 1e-6);
 }
 
+// Walking back and forth between two rooms of a universe whose rooms need different levels: each room's is
+// taken again at once, and a third room whose own level has settled is levelled after a one-second look.
+TEST(RawAlignment, RoomsEnteredAgainKeepTheirLevel) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign8-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  {
+    std::ofstream f(path);
+    f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.0, "roll": 0.0},
+             "base_stations": [{"base_serial_number": 1,
+               "target_pose": {"pose": [0, 0, 0, 1, 1, 2, 3], "variance": 0}}]}],
+           "base_stations": [{"config": {"serialNumber": 1, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+             "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  }
+  lh::openvr::RawAlignment alignment;
+  std::string error;
+  ASSERT_TRUE(alignment.Load(path, &error)) << error;
+  std::filesystem::remove(path);
+  lh::SessionSnapshot snapshot;
+  lh::BaseStationState base;
+  base.id = 1; base.known = base.seen = base.origin = true;
+  snapshot.bases.push_back(base);
+  const auto tilt = [&] { return std::acos(std::clamp((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), -1.0, 1.0)); };
+  const auto enter = [&](const char* room, double angle, bool settled) {
+    snapshot.roomId = room;
+    snapshot.levelSettled = settled;
+    const Eigen::Quaterniond q(Eigen::AngleAxisd(angle, Eigen::Vector3d::UnitZ()));
+    snapshot.bases[0].worldFromBase.orientation = {q.w(), q.x(), q.y(), q.z()};
+  };
+  const auto run = [&](double seconds) {
+    for (int i = 0; i < int(seconds * 10 + 0.5); ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  };
+  enter("room-a", 0.0, true);
+  run(5);
+  ASSERT_LT(tilt(), 1e-6);
+  enter("room-b", 0.40, false);
+  run(11);
+  ASSERT_LT(tilt(), 1e-6);
+  ASSERT_EQ(alignment.LevelFixDecisions(), 1);
+  for (int walk = 0; walk < 2; ++walk) {
+    enter("room-a", 0.0, true);
+    run(0.1);
+    EXPECT_LT(tilt(), 1e-6) << "back in room a, walk " << walk;
+    run(5);
+    enter("room-b", 0.40, false);
+    run(0.1);
+    EXPECT_LT(tilt(), 1e-6) << "back in room b, walk " << walk;
+    run(5);
+  }
+  EXPECT_EQ(alignment.LevelFixDecisions(), 1);
+  enter("room-c", -0.30, true);
+  run(0.5);
+  EXPECT_GT(tilt(), 0.2) << "before its second look";
+  run(1);
+  EXPECT_LT(tilt(), 1e-6);
+  EXPECT_EQ(alignment.LevelFixDecisions(), 2);
+}
+
 // openhouse-level: the frame takes our room's level on the next update, before our level has settled;
 // once it settles, the frame glides to the settled level and holds it.
 TEST(RawAlignment, LevelNowTakesOurLevelAtOnce) {

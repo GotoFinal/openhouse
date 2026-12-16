@@ -16,13 +16,15 @@ bool RawAlignment::Load(const std::string& path, std::string* error) {
 bool RawAlignment::LoadText(const std::string& lighthousedb, std::string* error) {
   reference_ = {};
   anchor_ = 0; roomId_.clear(); rawFromWorld_.setIdentity();
-  levelDecided_ = false; levelFix_.setIdentity();
-  levelRoom_.clear(); levelPendingUp_.setZero(); levelConfirmAt_ = -1; levelNow_ = false;
+  levelDecided_ = false; levelFix_.setIdentity(); decided_.clear();
+  levelRoom_ = {}; levelPendingUp_.setZero(); levelConfirmAt_ = -1; levelNow_ = false;
   trimDecided_ = false; trimDegrees_ = 0; trimTime_ = firstTime_ = -1;
-  trimTarget_.setIdentity(); trim_.setIdentity(); trimRoom_.clear();
+  trimTarget_.setIdentity(); trim_.setIdentity(); trimRoom_ = {};
   return reference_.ImportSteamDatabase(lighthousedb, error);
 }
 bool RawAlignment::Update(const SessionSnapshot& snapshot) {
+  // Another room without the anchor: a new one at once, not a frame of no alignment first.
+  if (anchor_ && std::ranges::none_of(snapshot.bases, [&](const auto& b) { return b.id == anchor_ && b.known; })) anchor_ = 0;
   // Select the reference universe using observed base IDs, not a made-up room ID.
   if (!anchor_) {
     for (bool originOnly : {true, false}) {
@@ -56,23 +58,40 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
     // trim alone took 23 deg at 0.5 deg/s, only after the new room's level had settled: two minutes
     // of a tilted world.
     const double now = snapshot.hostTime;
+    const RoomAnchor key{snapshot.roomId, anchor_};
+    if (const auto known = decided_.find(key); known != decided_.end()) {
+      if (levelRoom_ != key) {
+        levelFix_ = known->second.levelFix;
+        levelRoom_ = key;
+        levelPendingUp_.setZero();
+      }
+      if (trimRoom_ != key) {
+        trimTarget_ = trim_ = known->second.trim;
+        trimDegrees_ = known->second.trimDegrees;
+        trimDecided_ = known->second.trimDecided;
+        trimRoom_ = key;
+        firstTime_ = now;
+        pendingUp_.setZero();
+        confirmAt_ = -1;
+      }
+    }
     const Eigen::Vector3d upRaw = levelFix_ * rawFromWorld_.rotation() * Eigen::Vector3d::UnitY();
     const double offLevel = std::acos(std::clamp(upRaw.y(), -1.0, 1.0));
     if (!levelDecided_) {
       levelDecided_ = true;
-      levelRoom_ = snapshot.roomId;
+      levelRoom_ = key;
       if (offLevel > kGrossLevelRad)
         levelFix_ = Eigen::Quaterniond::FromTwoVectors(upRaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
-    } else if (snapshot.roomId != levelRoom_) {
+    } else if (key != levelRoom_) {
       if (offLevel <= kGrossLevelRad) {
-        levelRoom_ = snapshot.roomId;
+        levelRoom_ = key;
         levelPendingUp_.setZero();
       } else if (now >= levelConfirmAt_) {
         const bool agrees = levelPendingUp_.norm() > 0 &&
                             std::acos(std::clamp(levelPendingUp_.dot(upRaw), -1.0, 1.0)) * 57.29577951308232 <= kConfirmAgreeDegrees;
         if (agrees) {
           levelFix_ = Eigen::Quaterniond::FromTwoVectors(upRaw, Eigen::Vector3d::UnitY()).toRotationMatrix() * levelFix_;
-          levelRoom_ = snapshot.roomId;
+          levelRoom_ = key;
           levelPendingUp_.setZero();
           levelFixDegrees_ = offLevel * 57.29577951308232;
           ++levelFixDecisions_;
@@ -80,7 +99,7 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
           trimDecided_ = false; pendingUp_.setZero(); confirmAt_ = -1;
         } else {
           levelPendingUp_ = upRaw;
-          levelConfirmAt_ = now + kConfirmSeconds;
+          levelConfirmAt_ = now + (snapshot.levelSettled ? kSettledConfirmSeconds : kConfirmSeconds);
         }
       }
     }
@@ -98,9 +117,9 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
     // no longer holds (after a reset, the old room, imported from this very universe, had needed none, and the
     // universe's own tilt came back for the rest of the session). Decided again once the new level has
     // settled, gliding from where it is.
-    if (snapshot.roomId != trimRoom_) {
-      if (!trimRoom_.empty()) { trimDecided_ = false; firstTime_ = now; pendingUp_.setZero(); confirmAt_ = -1; }
-      trimRoom_ = snapshot.roomId;
+    if (key != trimRoom_) {
+      if (trimRoom_.second) { trimDecided_ = false; firstTime_ = now; pendingUp_.setZero(); confirmAt_ = -1; }
+      trimRoom_ = key;
     }
     if (firstTime_ < 0) firstTime_ = now;
     // A large trim is taken only once a second look, kConfirmSeconds later, agrees: after a room reset, one was
@@ -117,7 +136,7 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
       ++trimDecisions_;
       pendingUp_.setZero();
       // Nothing later turns it back: a gross level still waiting for its second look is dropped.
-      levelRoom_ = snapshot.roomId;
+      levelRoom_ = key;
       levelPendingUp_.setZero();
     } else if (!trimDecided_ && (snapshot.levelSettled || now - firstTime_ > kTrimWaitSeconds) && now >= confirmAt_) {
       const Eigen::Vector3d up = rawFromWorld_.rotation() * Eigen::Vector3d::UnitY();
@@ -140,6 +159,13 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
     if (left.angle() > 1e-9)
       trim_ = Eigen::AngleAxisd(std::min(left.angle(), kTrimRad * dt), left.axis()).toRotationMatrix() * trim_;
     rawFromWorld_ = Eigen::Isometry3d(trim_) * rawFromWorld_;
+    if (levelRoom_ == key) {
+      Decided& d = decided_[key];
+      d.levelFix = levelFix_;
+      d.trim = trimTarget_;
+      d.trimDegrees = trimDegrees_;
+      d.trimDecided = trimDecided_;
+    }
     roomId_ = reference_.Active()->id;
     return true;
   }
