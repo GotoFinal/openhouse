@@ -180,6 +180,7 @@ struct DeviceTrackerTestAccess {
   static void Check(DeviceTracker& d, double now) { d.latestImu_ = now; d.CheckHealth(); }
   static void Acquired(DeviceTracker& d) { d.OnAcquired(); }
   static void Frame(DeviceTracker& d, const OpticalFrame& f) { d.HandleFrame(f); }
+  static void Lit(DeviceTracker& d, uint32_t base, double time) { d.recentLit_[base].push_back(time); }
   static void Imu(DeviceTracker& d, const ImuSample& s) { d.latestImu_ = s.time; d.TrackStillness(s); }
 };
 }
@@ -1033,6 +1034,39 @@ TEST(DeviceRecovery, SkippedLightIsNotRefusedLight) {
   DeviceTrackerTestAccess::Check(tracker, 12.51);
   EXPECT_FALSE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
   EXPECT_TRUE(restarted());
+}
+
+// Walking into another room switched the room under a controller tracking on the first room's base, with the new
+// room's base lit (as its alternate base): it stayed "acquiring" for good.
+TEST(DeviceRecovery, APrimaryBaseTheRoomDoesNotPlaceIsLeftForOneItDoes) {
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+  RoomMap room;
+  room.OnBaseSeen(Config(2), {});
+  ASSERT_TRUE(room.EstablishOrigin(2, {0.0, 0.0}, 1e-6));
+  DeviceTracker tracker("LHR-WALKED", model, &room);
+  for (uint32_t serial : {1u, 2u}) tracker.OnBaseConfig(Config(serial), {});
+  LighthouseDirect::Seed seed;
+  seed.base = 1; seed.calibrated = true; seed.time = 10.0;
+  seed.baseFromImu.translation() = Eigen::Vector3d(0, 0, -2);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(seed));
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).AddKnownAltBase(2, Pose(3, 0, 0, 90), 1e-4, 1e-4));
+  auto left = [&] {
+    bool r = false;
+    for (const auto& line : tracker.TakeLogs()) r |= line.find("has no place in the room") != std::string::npos;
+    return r;
+  };
+  DeviceTrackerTestAccess::Check(tracker, 10.1);
+  DeviceTrackerTestAccess::Check(tracker, 11.2);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped()) << "base 2 is not lit";
+  EXPECT_FALSE(left());
+  for (int i = 0; i < 6; ++i) DeviceTrackerTestAccess::Lit(tracker, 2, 11.0 + 0.04 * i);
+  DeviceTrackerTestAccess::Check(tracker, 11.25);
+  EXPECT_FALSE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
+  EXPECT_TRUE(left());
 }
 
 TEST(DeviceRecovery, InUseWhileMovedLatelyAndNotCharging) {

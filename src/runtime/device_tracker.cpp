@@ -269,6 +269,13 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
   if (frame.baseSerial) {
     lastFrame_[frame.baseSerial] = frame.syncTime;
     room_->OnBaseLight(frame.baseSerial);
+    std::set<int> sensors;
+    for (const auto& s : frame.samples) sensors.insert(s.sensor);
+    if (sensors.size() >= 4) {
+      auto& lit = recentLit_[frame.baseSerial];
+      lit.push_back(frame.syncTime);
+      while (lit.front() < frame.syncTime - 0.5) lit.pop_front();
+    }
   }
   // Frames carry the time between their base's sweeps in idealPeriod (1/60 stock).
   sweepInterval_ = frame.idealPeriod > 0 ? frame.idealPeriod : sweepInterval_;
@@ -770,6 +777,33 @@ void DeviceTracker::CheckHealth() {
       reacquireBlockedUntil_ = now + holdOff;
       ++reacquireBurst_;
       return;
+    }
+  }
+  // Not stock: the room has no place for the primary base (walked into another room, the room switched under the
+  // device) while a base the room places is in view. Light of the new room's bases still fits the filter as
+  // alternate-base updates, so the device never lost its light and stayed "acquiring" for good (live: a controller
+  // and a tracker, minutes after walking back).
+  if (!stock) {
+    const uint32_t primary = filter_->BaseSerial(0);
+    if (primary && room_->Active() && !room_->Base(primary)) {
+      if (!unplacedPrimarySince_) unplacedPrimarySince_ = Now();
+      const bool locatedLit = std::ranges::any_of(recentLit_, [&](const auto& entry) {
+        return entry.first != primary && room_->Base(entry.first) &&
+               std::ranges::count_if(entry.second, [&](double t) { return Now() - t < 0.5; }) >= kUnplacedPrimaryLitFrames;
+      });
+      if (locatedLit && Now() - *unplacedPrimarySince_ > kUnplacedPrimaryFor && Now() - unplacedResetAt_ > kUnplacedRetryAfter) {
+        char text[128];
+        std::snprintf(text, sizeof text, "primary base %08X has no place in the room: reacquiring on a base it has", primary);
+        Log(text);
+        const auto& f = filter_->Filter();
+        if (f.updateCount > 200 && f.CalibrationHealthy()) carry_ = f;
+        unplacedPrimarySince_.reset();
+        unplacedResetAt_ = Now();
+        ResetFilter();
+        return;
+      }
+    } else {
+      unplacedPrimarySince_.reset();
     }
   }
   if (!stock && multiRoom_) {

@@ -197,6 +197,15 @@ class DeviceTracker {
   uint64_t sortedFrames_ = 0, referencedFrames_ = 0;
   std::map<uint32_t, double> lastFrame_;  // last sweep time per base
   std::optional<double> preferLocatedSince_;
+  std::optional<double> unplacedPrimarySince_;
+  double unplacedResetAt_ = -1e300;
+  // Reacquiring on a placed base can fail (too weakly lit after all): not again at once, over and over.
+  static constexpr double kUnplacedRetryAfter = 3.0;
+  std::map<uint32_t, std::deque<double>> recentLit_;  // sync times of frames with 4+ sensors, 0.5 s
+  // A room still learning the base is given a moment; a room switched under the device doesn't learn it.
+  static constexpr double kUnplacedPrimaryFor = 1.0;
+  // Well-lit frames in 0.5 s from a base the room places: enough to bootstrap on.
+  static constexpr int kUnplacedPrimaryLitFrames = 4;
   bool charging_ = false;
   double lastMovedAt_ = -1e300;  // IMU time
   // Long enough for a player standing still a while; a tracker put down stops counting after it.
