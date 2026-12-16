@@ -1645,6 +1645,13 @@ void Ui::Map() {
   ImGui::PopStyleColor();
   ImGui::SameLine();
 
+  if (client_.Connected() && cal.value("level", false)) {
+    if (BigButton(TR("Level the view"), buttonWidth))
+      Send(R"({"cmd":"level"})", TR("Level the view"));
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip(TR("Turns SteamVR's room to the level openhouse measures from gravity"));
+    FloorCalibration();
+    return;
+  }
   const bool steamvr = st.value("steamvr", false);
   ImGui::BeginDisabled(!available || floorAt_ > 0);
   if (BigButton(TR("Calibrate floor"), buttonWidth)) {

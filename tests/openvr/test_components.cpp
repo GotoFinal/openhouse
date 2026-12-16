@@ -412,6 +412,51 @@ TEST(RawAlignment, ALargeLevelIsTakenOnlyWhenASecondLookAgrees) {
   EXPECT_LT(tilt(), 1e-6);
 }
 
+// openhouse-level: the frame takes our room's level on the next update, before our level has settled;
+// once it settles, the frame glides to the settled level and holds it.
+TEST(RawAlignment, LevelNowTakesOurLevelAtOnce) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign7-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  {
+    std::ofstream f(path);
+    f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.035, "roll": 0.0},
+             "base_stations": [{"base_serial_number": 1,
+               "target_pose": {"pose": [0, 0, 0, 1, 1, 2, 3], "variance": 0}}]}],
+           "base_stations": [{"config": {"serialNumber": 1, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+             "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  }
+  lh::openvr::RawAlignment alignment;
+  std::string error;
+  ASSERT_TRUE(alignment.Load(path, &error)) << error;
+  std::filesystem::remove(path);
+  EXPECT_FALSE(alignment.LevelNow()) << "no anchor yet";
+  lh::SessionSnapshot snapshot;
+  lh::BaseStationState base;
+  base.id = 1; base.known = base.seen = base.origin = true;
+  base.worldFromBase.orientation = {1, 0, 0, 0};
+  snapshot.bases.push_back(base);
+  const auto tilt = [&] { return std::acos(std::clamp((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), -1.0, 1.0)); };
+  ASSERT_TRUE(alignment.Update(snapshot));
+  ASSERT_GT(tilt(), 0.03);
+  const Eigen::Vector3d originInWorld = alignment.RawFromWorld().inverse() * Eigen::Vector3d::Zero();
+  ASSERT_TRUE(alignment.LevelNow());
+  snapshot.hostTime = 0.1;
+  ASSERT_TRUE(alignment.Update(snapshot));
+  EXPECT_LT(tilt(), 1e-6);
+  EXPECT_LT((alignment.RawFromWorld() * originInWorld).norm(), 1e-9) << "about SteamVR's origin, like the trim";
+  // our level settles 1 deg away from the accelerometer's
+  snapshot.levelSettled = true;
+  const Eigen::Quaterniond relevel(Eigen::AngleAxisd(0.0175, Eigen::Vector3d::UnitX()));
+  snapshot.bases[0].worldFromBase.orientation = {relevel.w(), relevel.x(), relevel.y(), relevel.z()};
+  for (int i = 2; i <= 300; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_LT(tilt(), 1e-6);
+  EXPECT_EQ(alignment.LevelTrimDecisions(), 2);
+  // pressed again with the level settled: held from then on
+  ASSERT_TRUE(alignment.LevelNow());
+  for (int i = 301; i <= 400; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_LT(tilt(), 1e-6);
+  EXPECT_EQ(alignment.LevelTrimDecisions(), 3);
+}
+
 // A room whose level never settles still gets SteamVR's frame levelled, after a wait.
 TEST(RawAlignment, LevelsAfterAWaitWhenOurLevelNeverSettles) {
   const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign3-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();

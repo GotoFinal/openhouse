@@ -17,6 +17,7 @@ bool RawAlignment::LoadText(const std::string& lighthousedb, std::string* error)
   reference_ = {};
   anchor_ = 0; roomId_.clear(); rawFromWorld_.setIdentity();
   levelDecided_ = false; levelFix_.setIdentity();
+  levelNow_ = false;
   trimDecided_ = false; trimDegrees_ = 0; trimTime_ = firstTime_ = -1;
   trimTarget_.setIdentity(); trim_.setIdentity(); trimRoom_.clear();
   return reference_.ImportSteamDatabase(lighthousedb, error);
@@ -79,7 +80,17 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
     // A large trim is taken only once a second look, kConfirmSeconds later, agrees: after a room reset, one was
     // decided at 16.5 deg while the room itself agreed with the old one to 0.4 deg (and with SteamVR's frame to 2),
     // and the whole world tilted toward it. A real difference is still there 10 s later; a passing one isn't.
-    if (!trimDecided_ && (snapshot.levelSettled || now - firstTime_ > kTrimWaitSeconds) && now >= confirmAt_) {
+    if (levelNow_) {
+      levelNow_ = false;
+      const Eigen::Vector3d up = rawFromWorld_.rotation() * Eigen::Vector3d::UnitY();
+      trimTarget_ = trim_ = Eigen::Quaterniond::FromTwoVectors(up, Eigen::Vector3d::UnitY()).toRotationMatrix();
+      trimDegrees_ = std::acos(std::clamp(up.y(), -1.0, 1.0)) * 57.29577951308232;
+      // Before our level settles it's still the origin's accelerometer, a few degrees off: the trim is decided
+      // again once it settles, gliding the rest.
+      trimDecided_ = snapshot.levelSettled;
+      ++trimDecisions_;
+      pendingUp_.setZero();
+    } else if (!trimDecided_ && (snapshot.levelSettled || now - firstTime_ > kTrimWaitSeconds) && now >= confirmAt_) {
       const Eigen::Vector3d up = rawFromWorld_.rotation() * Eigen::Vector3d::UnitY();
       const double degrees = std::acos(std::clamp(up.y(), -1.0, 1.0)) * 57.29577951308232;
       const bool large = degrees > kConfirmAboveDegrees;
@@ -106,5 +117,10 @@ bool RawAlignment::Update(const SessionSnapshot& snapshot) {
   // Do not apply an alignment to an unrelated room, or to an invalidated anchor.
   anchor_ = 0; roomId_.clear(); rawFromWorld_.setIdentity();
   return false;
+}
+bool RawAlignment::LevelNow() {
+  if (!anchor_) return false;
+  levelNow_ = true;
+  return true;
 }
 }

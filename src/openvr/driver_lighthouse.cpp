@@ -2361,6 +2361,11 @@ class Provider : public IServerTrackedDeviceProvider {
     return true;
   }
 
+  bool InSteamFrame() const { return steamFrame_ || (steamRooms_ && roomFrame_.frame == RoomFrame::Steam); }
+  bool LevelAvailable() const {
+    return InSteamFrame() && (!alignment_.RoomId().empty() || (!steamFrame_ && !setUpAlignment_.RoomId().empty()));
+  }
+
   void PublishSettings() {
     nlohmann::json j = applied_;
     j["host"] = HostName();
@@ -2381,7 +2386,8 @@ class Provider : public IServerTrackedDeviceProvider {
       const Eigen::Matrix3d r = c.rotation();
       j["calibration"] = {{"available", !steamvrHostNow() && hostFrame_.Anchored() && !steamFrame_},
                           {"yaw", std::atan2(r(0, 2), r(0, 0)) * 57.29577951308232},
-                          {"floor", -c.translation().y()}, {"x", c.translation().x()}, {"z", c.translation().z()}};
+                          {"floor", -c.translation().y()}, {"x", c.translation().x()}, {"z", c.translation().z()},
+                          {"level", LevelAvailable()}};
       // The floor in the map's (telemetry) frame: only the floor actions set y. Both transforms are yaw-only.
       // shortcut: no floor under a SteamVR host (Room Setup's floor isn't in our frame); add it from steam_rooms if asked.
       if (j["calibration"]["available"].get<bool>() && c.translation().y() != 0)
@@ -2602,6 +2608,15 @@ class Provider : public IServerTrackedDeviceProvider {
       return true;
     }
     if (cmd == "calibrate") return Calibrate(j, error);
+    if (cmd == "level") {
+      // SteamVR's frame turned to our room's level now (openhouse-level): our own frame always is.
+      if (!InSteamFrame()) { *error = "the view is in openhouse's own frame, which is always level"; return false; }
+      const bool imported = alignment_.LevelNow();
+      const bool setUp = !steamFrame_ && setUpAlignment_.LevelNow();
+      if (!imported && !setUp) { *error = "no room is aligned to SteamVR's yet"; return false; }
+      Log("levelling the view to our room now (level command)");
+      return true;
+    }
     if (cmd == "resetRoom") {
       Log("room reset from openhouse-overlay");
       session_->ResetRoom();
