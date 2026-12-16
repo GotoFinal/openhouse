@@ -1237,6 +1237,32 @@ TEST(RoomMap, MovesToTheOtherRoomOnceTheFirstRoomsLightIsGone) {
   std::filesystem::remove(a);
 }
 
+// The level being glided in belongs to the room it was learned in, not to the room switched to.
+TEST(RoomMap, SwitchingRoomsDropsTheLevelBeingGlidedIn) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto a = WriteTwoRooms();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(a));
+  std::filesystem::remove(a);
+  room.OnBaseSeen(Config(0x11), {});
+  ASSERT_NE(room.Active(), nullptr);
+  const std::string first = room.Active()->id;
+  room.Advance(0);
+  room.RefineOriginTilt(0x11, {0.10, 0.0}, 1e-6, 0);
+  testNow += 60;
+  room.OnBaseSeen(Config(0x22), {});
+  ASSERT_NE(room.Active()->id, first);
+  const Eigen::Matrix3d before = room.Base(0x22)->worldFromBase.rotation();
+  double worst = 0;
+  for (int i = 1; i < 100; ++i) {
+    room.Advance(0.1 * i);
+    room.RefineOriginTilt(0x22, {0.0, 0.0}, 1e-6, 0.1 * i);
+    worst = std::max(worst, Eigen::AngleAxisd(before.transpose() * room.Base(0x22)->worldFromBase.rotation()).angle());
+  }
+  EXPECT_LT(worst, 1e-6);
+  RoomMap::SetClockForTest(nullptr);
+}
+
 struct ReplayResult {
   std::vector<SessionEvent> events;
   std::map<std::string, int> valid, total;
