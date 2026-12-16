@@ -89,7 +89,7 @@ class RoomMap {
   // Placed but not trusted (relearning, or 1 cm+ uncertain) for kStuckFor running (host time, SetClock):
   // only a room solve places it again. Mixing light, keyframes are taken for it then (DeviceTracker).
   bool Stuck(uint32_t serial);
-  void SetClock(double now) { clock_ = now; }
+  void SetClock(double now) { clock_ = now; clockSet_ = true; }
   std::vector<RoomBase> Bases() const;
   bool Empty() const;
   // Locked: placed well (100+ keyframes, this session or saved), and not bumped. Only a
@@ -170,6 +170,9 @@ class RoomMap {
   // An origin's level from a base accelerometer or from SteamVR's database: devices will refine it.
   std::map<uint32_t, double> untrustedSince_;  // Stuck
   double clock_ = 0;
+  bool clockSet_ = false;
+  // Host time once the session gives it (a replay's capture time), else Now(): what the room choice goes by.
+  double HostNow() const { return clockSet_ ? clock_ : Now(); }
   // EstablishOrigin: on 1.0, the B/master is a steadier origin than the C/slave timed off it, so a
   // slave's origin is deferred briefly to let the master take it. Keyed to the room id so it restarts
   // for each new room; after this long with no master origin, the slave is accepted anyway.
@@ -213,7 +216,7 @@ class RoomMap {
   std::map<uint32_t, std::pair<BaseConfig, BaseDynamicState>> configs_;
   std::map<uint32_t, std::vector<uint8_t>> frames_;
   std::map<uint32_t, int> seenResetCount_;  // this session
-  std::map<uint32_t, double> lastSeen_;     // when each base's calibration last came (Now())
+  std::map<uint32_t, double> lastSeen_;     // when each base's calibration last came (HostNow())
   std::set<uint32_t> conflictedBases_;
   std::map<std::string, double> lastObservation_;
   std::map<uint32_t, Bluetooth> bluetooth_;

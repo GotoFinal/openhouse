@@ -1329,6 +1329,7 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
 }
 
 void SessionImpl::ObserveBaseConfig(const DeviceId& id, const BaseConfig& config, const BaseDynamicState& dynamic) {
+  room_.SetClock(now_);
   const int ch = dynamic.sobChannel;
   const bool blocked = ch >= 0 && ch < sob::kChannels && conflictedChannels_[ch];
   if (blocked && (dynamic.cached || !config.valid || config.cal.size() != 14)) return;

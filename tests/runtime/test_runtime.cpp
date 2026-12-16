@@ -1084,30 +1084,37 @@ TEST(RoomMap, PersistsRoomsConfigsAndOotxFrames) {
 namespace {
 double testNow = 1e9;
 double TestClock() { return testNow; }
-}  // namespace
 
-// Two rooms, a base in each: walking from one into the other moves to it once the first room's
-// base is out of sight, and back again (it stayed in the first room for good).
-TEST(RoomMap, MovesToTheRoomWhoseBasesAreInView) {
+// A room map file with two rooms, base 0x11 the origin of one and 0x22 of the other. Call with the test clock set.
+std::string WriteTwoRooms() {
   const auto dir = std::filesystem::temp_directory_path();
   const auto pid = std::to_string(lh::platform::ProcessId());
   const auto a = (dir / ("lh-test-rooma-" + pid + ".json")).string(), b = (dir / ("lh-test-roomb-" + pid + ".json")).string();
-  RoomMap::SetClockForTest(&TestClock);
   {
     RoomMap room;
     room.OnBaseSeen(Config(0x11), {});
     room.EstablishOrigin(0x11, {0.0, 0.0}, 1e-6);
-    ASSERT_TRUE(room.Save(a));
+    EXPECT_TRUE(room.Save(a));
     testNow += 10;
     RoomMap other;
     other.OnBaseSeen(Config(0x22), {});
     other.EstablishOrigin(0x22, {0.0, 0.0}, 1e-6);
-    ASSERT_TRUE(other.Save(b));
+    EXPECT_TRUE(other.Save(b));
   }
   auto ja = nlohmann::json::parse(ReadFile(a)), jb = nlohmann::json::parse(ReadFile(b));
   for (auto& r : jb["rooms"]) ja["rooms"].push_back(r);
   for (auto& c : jb["baseStations"]) ja["baseStations"].push_back(c);
   std::ofstream(a) << ja.dump();
+  std::filesystem::remove(b);
+  return a;
+}
+}  // namespace
+
+// Two rooms, a base in each: walking from one into the other moves to it once the first room's
+// base is out of sight, and back again (it stayed in the first room for good).
+TEST(RoomMap, MovesToTheRoomWhoseBasesAreInView) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto a = WriteTwoRooms();
   RoomMap room;
   ASSERT_TRUE(room.Load(a));
   room.OnBaseSeen(Config(0x11), {});
@@ -1125,7 +1132,28 @@ TEST(RoomMap, MovesToTheRoomWhoseBasesAreInView) {
   EXPECT_EQ(room.Active()->id, first);
   RoomMap::SetClockForTest(nullptr);
   std::filesystem::remove(a);
-  std::filesystem::remove(b);
+}
+
+// A replay runs faster than the wall clock, by however much the machine allows: the room choice goes by the
+// session's host time, or the same replay switched rooms at different moments.
+TEST(RoomMap, ChoosesTheRoomByTheSessionsClock) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto a = WriteTwoRooms();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(a));
+  double host = 500;
+  room.SetClock(host);
+  room.OnBaseSeen(Config(0x11), {});
+  ASSERT_NE(room.Active(), nullptr);
+  const std::string first = room.Active()->id;
+  room.SetClock(host += 60);
+  room.OnBaseSeen(Config(0x22), {});
+  EXPECT_NE(room.Active()->id, first);
+  room.SetClock(host += 60);
+  room.OnBaseSeen(Config(0x11), {});
+  EXPECT_EQ(room.Active()->id, first);
+  RoomMap::SetClockForTest(nullptr);
+  std::filesystem::remove(a);
 }
 
 struct ReplayResult {

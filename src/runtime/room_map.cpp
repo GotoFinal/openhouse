@@ -382,7 +382,7 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
   seenResetCount_[serial] = resetCount;
   CheckAccel(serial, dynamic, saved ? &*saved : nullptr);
 
-  const double now = Now();
+  const double now = HostNow();
   lastSeen_[serial] = now;
   // Choose the room when a base first shows up, and whenever one the active room doesn't have
   // is seen: walking from one room into another, the second room's bases are already known
