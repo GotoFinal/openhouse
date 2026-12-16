@@ -180,6 +180,7 @@ struct DeviceTrackerTestAccess {
   static void Check(DeviceTracker& d, double now) { d.latestImu_ = now; d.CheckHealth(); }
   static void Acquired(DeviceTracker& d) { d.OnAcquired(); }
   static void Frame(DeviceTracker& d, const OpticalFrame& f) { d.HandleFrame(f); }
+  static void Imu(DeviceTracker& d, const ImuSample& s) { d.latestImu_ = s.time; d.TrackStillness(s); }
 };
 }
 
@@ -610,6 +611,26 @@ TEST(RoomMap, LevelSettlesOnceItStopsChanging) {
   EXPECT_TRUE(imported.LevelSettled());
 }
 
+// A tracker lying on a bed was 1.7 deg off the moving devices for the room's origin.
+TEST(RoomMap, ADeviceLyingStillLevelsTheRoomOnlyWithoutAMovingOne) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1.5e-4));
+  const auto pitchOf = [](const RoomMap& r) { return std::asin(std::clamp(-r.Base(1)->worldFromBase.rotation()(1, 2), -1.0, 1.0)); };
+  double t = 100;
+  for (; t < 220; t += 0.01) {
+    room.Advance(t);
+    room.RefineOriginTilt(1, {0.03, 0}, 1e-6, t, false);
+    room.RefineOriginTilt(1, {0.0, 0}, 1e-6, t, true);
+  }
+  EXPECT_LT(std::abs(pitchOf(room)), 0.05 * 0.0175);
+  const int samples = room.Base(1)->levelSamples;
+  for (; t < 300; t += 0.01) { room.Advance(t); room.RefineOriginTilt(1, {0.03, 0}, 1e-6, t, false); }
+  EXPECT_EQ(room.Base(1)->levelSamples, samples) << "within 2 minutes of the moving device's last estimate";
+  for (; t < 400; t += 0.01) { room.Advance(t); room.RefineOriginTilt(1, {0.03, 0}, 1e-6, t, false); }
+  EXPECT_GT(room.Base(1)->levelSamples, samples);
+}
+
 TEST(RoomMap, KeepsA2StationsChannelAcrossARestart) {
   RoomMap room;
   BaseConfig config = Config(7);
@@ -1012,6 +1033,35 @@ TEST(DeviceRecovery, SkippedLightIsNotRefusedLight) {
   DeviceTrackerTestAccess::Check(tracker, 12.51);
   EXPECT_FALSE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
   EXPECT_TRUE(restarted());
+}
+
+TEST(DeviceRecovery, InUseWhileMovedLatelyAndNotCharging) {
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+  RoomMap room;
+  DeviceTracker tracker("LHR-WORN", model, &room);
+  ImuSample s;
+  s.accel = {0, 9.81, 0};
+  for (int i = 0; i < 100; ++i) {
+    s.time = 1.0 + 0.01 * i;
+    s.accel[1] = 9.81 + 0.01 * ((i & 1) ? 1 : -1);
+    DeviceTrackerTestAccess::Imu(tracker, s);
+  }
+  EXPECT_FALSE(tracker.InUse()) << "lying still since it was switched on";
+  s.time = 2.5;
+  s.accel = {0.5, 9.9, 0.2};
+  DeviceTrackerTestAccess::Imu(tracker, s);
+  EXPECT_TRUE(tracker.InUse());
+  tracker.SetCharging(true);
+  EXPECT_FALSE(tracker.InUse());
+  tracker.SetCharging(false);
+  s.time = 200;
+  s.accel = {0, 9.81, 0};
+  DeviceTrackerTestAccess::Imu(tracker, s);
+  EXPECT_FALSE(tracker.InUse()) << "put down for good";
 }
 
 TEST(DeviceRecovery, InvalidImuCalibrationIsNeverCarriedOver) {

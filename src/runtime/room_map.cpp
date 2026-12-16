@@ -1010,7 +1010,7 @@ bool RoomMap::LevelSettled() const {
   return false;
 }
 
-bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time) {
+bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time, bool inUse) {
   constexpr double kLevelSlew = 0.05 * 0.017453292519943295, kFirstLevelSlew = 2.0 * 0.017453292519943295;  // rad/s
   Room* room = ActiveRoom();
   if (!room || frozen_ || Conflicted(serial)) return false;
@@ -1041,7 +1041,13 @@ bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& til
   const double off = std::acos(std::clamp((levelUp_ ? *levelUp_ : upNow).dot(upEstimate), -1.0, 1.0));
   const bool outlier = off > (origin.levelSamples >= kSettledSamples ? kOutlierSettled : kOutlierLearning) &&
                        origin.levelSamples > 0;   // (the first device level replaces the accelerometer's, whatever it is)
-  if (tiltVariance < kUnconverged && !outlier && !(advanceTime_ - levelSampleAt_ < kSampleEvery)) {
+  // A device lying still can't tell its accelerometer's error from the origin's tilt: a tracker on a bed was
+  // 1.7 deg off the moving devices. It still levels a room no moving device does (a single tracker used to
+  // calibrate another headset).
+  const bool usable = tiltVariance < kUnconverged && !outlier;
+  if (usable && inUse) inUseLevelAt_ = advanceTime_;
+  const bool movingLevels = advanceTime_ - inUseLevelAt_ < kInUseLevelFor;
+  if (usable && (inUse || !movingLevels) && !(advanceTime_ - levelSampleAt_ < kSampleEvery)) {
     levelSampleAt_ = advanceTime_;
     const int n = std::min(origin.levelSamples + 1, kMaxSamples);
     // Averaged as the world's up seen from the origin (its base frame): only the tilt. A whole rotation
@@ -1116,7 +1122,7 @@ void RoomMap::ForgetAll() {
   relearned_.clear();
   levelTarget_.reset();
   levelUp_.reset();
-  levelSampleAt_ = std::numeric_limits<double>::quiet_NaN();
+  levelSampleAt_ = inUseLevelAt_ = std::numeric_limits<double>::quiet_NaN();
   levelTime_ = advanceTime_ = levelTargetAt_ = std::numeric_limits<double>::quiet_NaN();
   solvedTarget_.clear();
   levelled_ = false;

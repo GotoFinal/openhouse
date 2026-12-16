@@ -1314,6 +1314,7 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
   if (newIdentity) PushIdentities();
   for (const auto& [config, dynamic] : decoded) ObserveBaseConfig(id, config, dynamic);
   room_.SetClock(now_);
+  d.tracker->SetCharging(d.info.charging);
   d.tracker->Process();
   ShareMultiLayout(id, d);
   TakeKeyframes(d);

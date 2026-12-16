@@ -151,7 +151,8 @@ class RoomMap {
   // re-levels the whole room once the variance is clearly lower.
   // Moves bases toward their latest room-solver poses, rate-limited (session time).
   void Advance(double time);
-  bool RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time = 0);
+  bool RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time = 0,
+                        bool inUse = true);
   uint32_t Origin() const;
   // A base was knocked (its accelerometer turned, or the solves say so): its pose is
   // relearned from fresh keyframes. The origin is relearned against another placed
@@ -228,6 +229,8 @@ class RoomMap {
   std::optional<Eigen::Matrix3d> levelTarget_;  // where RefineOriginTilt is turning the room
   double levelTargetAt_ = std::numeric_limits<double>::quiet_NaN();  // when it was last set
   double levelSampleAt_ = std::numeric_limits<double>::quiet_NaN();  // when an estimate was last averaged in
+  double inUseLevelAt_ = std::numeric_limits<double>::quiet_NaN();   // when a device in use last offered one
+  static constexpr double kInUseLevelFor = 120;
   std::optional<Eigen::Vector3d> levelUp_;  // the averaged up, in the origin's base frame
   double levelTime_ = std::numeric_limits<double>::quiet_NaN(), advanceTime_ = std::numeric_limits<double>::quiet_NaN();
   std::map<uint32_t, Eigen::Isometry3d> solvedTarget_;

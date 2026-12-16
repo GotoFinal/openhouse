@@ -604,9 +604,9 @@ void DeviceTracker::SyncRoom() {
     // (The room still turns toward its level every call: it glides.)
     constexpr double kCalmTurn = 0.5;   // rad/s, ~30 deg/s
     const bool calm = std::sqrt(f.x[13] * f.x[13] + f.x[14] * f.x[14] + f.x[15] * f.x[15]) < kCalmTurn;
-    if (!firstLevel) room_->RefineOriginTilt(primary, {f.x[16], f.x[17]}, calm ? f.P(16, 16) : 1.0, filter_->Time());
+    if (!firstLevel) room_->RefineOriginTilt(primary, {f.x[16], f.x[17]}, calm ? f.P(16, 16) : 1.0, filter_->Time(), InUse());
     else if (Now() - calibratedAt_ >= kLevelAfter)
-      room_->RefineOriginTilt(primary, {f.x[16], f.x[17]}, std::max(f.P(16, 16), kTiltFloor), filter_->Time());
+      room_->RefineOriginTilt(primary, {f.x[16], f.x[17]}, std::max(f.P(16, 16), kTiltFloor), filter_->Time(), InUse());
   }
   // Room-solver bases are the joint estimate from every device: keep the filter's
   // alternate-base states on them where the room knows better. Also when the filter
@@ -1106,6 +1106,8 @@ void DeviceTracker::UpdateOutput() {
 
 TrackerOutput DeviceTracker::Output() const { return output_; }
 
+bool DeviceTracker::InUse() const { return !charging_ && (imuDisabled_ || Now() - lastMovedAt_ < kInUseFor); }
+
 // Physically still (lying on a bed or a desk, standing in a charger): the gyro, less
 // the filter's bias, below ~0.9 deg/s and the accelerometer within 0.04 m/s^2 of its
 // running mean, for 0.5 s. A hand held in the air doesn't get there; any motion
@@ -1122,6 +1124,9 @@ void DeviceTracker::TrackStillness(const ImuSample& s) {
   accelMean_ += 0.05 * (a - accelMean_);
   const bool quiet = calibrated && !s.saturated && gyro < kGyro && accel < kAccel;
   const bool moving = !calibrated || s.saturated || gyro > 2 * kGyro || accel > 2 * kAccel;
+  // Clearly handled or worn, calibrated or not (an uncalibrated gyro's bias is far below kMovedGyro).
+  constexpr double kMovedGyro = 0.2, kMovedAccel = 0.3;
+  if (s.saturated || gyro > kMovedGyro || accel > kMovedAccel) lastMovedAt_ = s.time;
   if (moving) { quietSince_.reset(); still_ = false; }
   else if (quiet && !quietSince_) quietSince_ = s.time;
   if (quietSince_ && s.time - *quietSince_ > kSettle) still_ = true;

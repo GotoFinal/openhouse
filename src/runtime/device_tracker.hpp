@@ -70,6 +70,10 @@ class DeviceTracker {
     allowHold_ = on;
     if (!on) heldPose_.reset();
   }
+  void SetCharging(bool on) { charging_ = on; }
+  // Worn or held: not charging, and clearly moved in the last kInUseFor. The room's level comes from these devices
+  // when there are any (RoomMap::RefineOriginTilt).
+  bool InUse() const;
   void SetSmoothing(double position, double rotation) {
     smoothPosition_ = std::max(0.0, position);
     smoothRotation_ = std::max(0.0, rotation);
@@ -193,6 +197,10 @@ class DeviceTracker {
   uint64_t sortedFrames_ = 0, referencedFrames_ = 0;
   std::map<uint32_t, double> lastFrame_;  // last sweep time per base
   std::optional<double> preferLocatedSince_;
+  bool charging_ = false;
+  double lastMovedAt_ = -1e300;  // IMU time
+  // Long enough for a player standing still a while; a tracker put down stops counting after it.
+  static constexpr double kInUseFor = 120;
   uint64_t framesHandled_ = 0;
   // Light diagnostics, logged as a summary (LogLightDiagnostics): what became of each light frame handed to
   // the filter, how far behind the IMU the light was, and how long a processing pass took. For tracking that
