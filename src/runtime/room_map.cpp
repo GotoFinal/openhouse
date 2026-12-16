@@ -80,6 +80,9 @@ Eigen::Matrix3d Leveling(double pitch, double roll, int method) {
 namespace {
 // A base's calibration comes with its OOTX, every few seconds while it is in view.
 constexpr double kVisibleFor = 20.0;
+// A base in view sweeps a device 50 times a second; gaps under a second or two are occlusion. Walking into
+// another room, its bases weren't used until the first room's OOTX was kVisibleFor old: 18 s untracked.
+constexpr double kLightVisibleFor = 2.0, kLightChoiceEvery = 0.25;
 double (*clockForTest)() = nullptr;
 }  // namespace
 
@@ -388,37 +391,15 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
   // is seen: walking from one room into another, the second room's bases are already known
   // this session, and with first sightings alone the first room was kept for good.
   if (!firstSighting && (active_ < 0 || rooms_[size_t(active_)].bases.count(serial))) return;
-  // Visible: seen in the last kVisibleFor seconds, not at any time this session (then a room
-  // once seen was "visible" forever and never left).
-  auto visibleIn = [&](const Room& room) {
-    int n = 0;
-    for (const auto& [s, t] : lastSeen_) n += room.bases.count(s) != 0 && now - t < kVisibleFor;
-    return n;
-  };
-  if (active_ >= 0 && (rooms_[size_t(active_)].bases.count(serial) || visibleIn(rooms_[size_t(active_)]) > 0)) {
-    // stay
-  } else {
-    int best = -1;
-    for (size_t i = 0; i < rooms_.size(); ++i) {
-      if (!rooms_[i].bases.count(serial)) continue;
-      if (best < 0 || visibleIn(rooms_[i]) > visibleIn(rooms_[size_t(best)]) ||
-          (visibleIn(rooms_[i]) == visibleIn(rooms_[size_t(best)]) && rooms_[i].updated > rooms_[size_t(best)].updated))
-        best = int(i);
-    }
-    if (best >= 0) {
-      active_ = best;
-      Log("Using room " + rooms_[size_t(best)].id + " (base " + Hex(serial) + ")");
-      ++revision_;
-    } else if (active_ < 0) {
-      Room room;
-      room.source = "lh";
-      room.id = "room-" + std::to_string(int64_t(Now()));
-      room.updated = Now();
-      rooms_.push_back(room);
-      active_ = int(rooms_.size()) - 1;
-      Log("Created new room " + room.id + " (no stored room contains base " + Hex(serial) + ")");
-      Changed();
-    }
+  if (!SwitchRoomFor(serial, now) && active_ < 0) {
+    Room room;
+    room.source = "lh";
+    room.id = "room-" + std::to_string(int64_t(Now()));
+    room.updated = Now();
+    rooms_.push_back(room);
+    active_ = int(rooms_.size()) - 1;
+    Log("Created new room " + room.id + " (no stored room contains base " + Hex(serial) + ")");
+    Changed();
   }
   if (auto* room = ActiveRoom()) {
     auto found = room->bases.find(serial);
@@ -448,6 +429,44 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
       Changed();
     }
   }
+}
+
+void RoomMap::OnBaseLight(uint32_t serial) {
+  const double now = HostNow();
+  lastLight_[serial] = now;
+  if (active_ < 0 || Conflicted(serial) || rooms_[size_t(active_)].bases.contains(serial)) return;
+  if (now - lightChoiceAt_ < kLightChoiceEvery) return;
+  lightChoiceAt_ = now;
+  SwitchRoomFor(serial, now);
+}
+
+// Visible: its light came in the last kLightVisibleFor seconds or, for a base no device has
+// used the light of, its OOTX in the last kVisibleFor; not at any time this session (then a room
+// once seen was "visible" forever and never left).
+int RoomMap::VisibleIn(const Room& room, double now) const {
+  return int(std::ranges::count_if(room.bases, [&](const auto& entry) {
+    if (const auto light = lastLight_.find(entry.first); light != lastLight_.end()) return now - light->second < kLightVisibleFor;
+    const auto seen = lastSeen_.find(entry.first);
+    return seen != lastSeen_.end() && now - seen->second < kVisibleFor;
+  }));
+}
+
+bool RoomMap::SwitchRoomFor(uint32_t serial, double now) {
+  if (active_ >= 0 && (rooms_[size_t(active_)].bases.contains(serial) || VisibleIn(rooms_[size_t(active_)], now) > 0)) return false;
+  int best = -1, bestVisible = 0;
+  for (size_t i = 0; i < rooms_.size(); ++i) {
+    if (!rooms_[i].bases.contains(serial)) continue;
+    const int visible = VisibleIn(rooms_[i], now);
+    if (best < 0 || visible > bestVisible || (visible == bestVisible && rooms_[i].updated > rooms_[size_t(best)].updated)) {
+      best = int(i);
+      bestVisible = visible;
+    }
+  }
+  if (best < 0) return false;
+  active_ = best;
+  Log("Using room " + rooms_[size_t(best)].id + " (base " + Hex(serial) + ")");
+  ++revision_;
+  return true;
 }
 
 // Once a session, when the origin is first seen: its own accelerometer (OOTX) against
@@ -1118,6 +1137,8 @@ void RoomMap::ForgetAll() {
   active_ = -1;
   seenResetCount_.clear();
   lastSeen_.clear();
+  lastLight_.clear();
+  lightChoiceAt_ = -1;
   lastObservation_.clear();
   relearned_.clear();
   levelTarget_.reset();

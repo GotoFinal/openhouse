@@ -76,6 +76,9 @@ class RoomMap {
 
   // A base became visible (OOTX). May switch/create the active room.
   void OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynamic);
+  // A base's sweep reached a device (DeviceTracker). May switch the active room: walking from one room
+  // into another, the second is chosen once the first's light is gone, not once its OOTX is.
+  void OnBaseLight(uint32_t serial);
   // Base calibrations remembered from earlier sessions / SteamVR.
   const std::map<uint32_t, std::pair<BaseConfig, BaseDynamicState>>& KnownConfigs() const { return configs_; }
   // OOTX frames (data bits) per base, for fast identification.
@@ -218,6 +221,11 @@ class RoomMap {
   std::map<uint32_t, std::vector<uint8_t>> frames_;
   std::map<uint32_t, int> seenResetCount_;  // this session
   std::map<uint32_t, double> lastSeen_;     // when each base's calibration last came (HostNow())
+  std::map<uint32_t, double> lastLight_;    // when each base's sweep last reached a device (HostNow())
+  double lightChoiceAt_ = -1;
+  int VisibleIn(const Room& room, double now) const;
+  // Switches to the room containing serial that's most visible, unless the active room has it or is visible.
+  bool SwitchRoomFor(uint32_t serial, double now);
   std::set<uint32_t> conflictedBases_;
   std::map<std::string, double> lastObservation_;
   std::map<uint32_t, Bluetooth> bluetooth_;

@@ -1206,6 +1206,37 @@ TEST(RoomMap, ChoosesTheRoomByTheSessionsClock) {
   std::filesystem::remove(a);
 }
 
+// Walking into the other room, its base's light switches to it 2 s after the first room's light stops, long
+// before the first room's OOTX is kVisibleFor old (18 s untracked), and back the same way.
+TEST(RoomMap, MovesToTheOtherRoomOnceTheFirstRoomsLightIsGone) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto a = WriteTwoRooms();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(a));
+  room.OnBaseSeen(Config(0x11), {});
+  room.OnBaseLight(0x11);
+  ASSERT_NE(room.Active(), nullptr);
+  const std::string first = room.Active()->id;
+  testNow += 1;
+  room.OnBaseLight(0x22);
+  EXPECT_EQ(room.Active()->id, first) << "the first room's light came 1 s ago";
+  testNow += 1.5;
+  room.OnBaseLight(0x22);
+  EXPECT_NE(room.Active()->id, first);
+  const std::string second = room.Active()->id;
+  testNow += 0.5;
+  room.OnBaseSeen(Config(0x11), {});
+  EXPECT_EQ(room.Active()->id, second) << "an OOTX of the first room's base while the second's light comes";
+  testNow += 0.5;
+  room.OnBaseLight(0x11);
+  EXPECT_EQ(room.Active()->id, second);
+  testNow += 2.5;
+  room.OnBaseLight(0x11);
+  EXPECT_EQ(room.Active()->id, first);
+  RoomMap::SetClockForTest(nullptr);
+  std::filesystem::remove(a);
+}
+
 struct ReplayResult {
   std::vector<SessionEvent> events;
   std::map<std::string, int> valid, total;

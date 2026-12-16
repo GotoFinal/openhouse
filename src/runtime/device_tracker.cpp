@@ -266,7 +266,10 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
   const OpticalFrame& frame = check ? checked : original;
   const bool wasTracking = filter_->Bootstrapped();
 
-  if (frame.baseSerial) lastFrame_[frame.baseSerial] = frame.syncTime;
+  if (frame.baseSerial) {
+    lastFrame_[frame.baseSerial] = frame.syncTime;
+    room_->OnBaseLight(frame.baseSerial);
+  }
   // Frames carry the time between their base's sweeps in idealPeriod (1/60 stock).
   sweepInterval_ = frame.idealPeriod > 0 ? frame.idealPeriod : sweepInterval_;
   multiRoom_ |= frame.idealPeriod > 0.02;  // multi-station frames carry N/60
