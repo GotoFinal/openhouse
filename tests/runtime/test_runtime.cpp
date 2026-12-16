@@ -1446,6 +1446,34 @@ TEST(RoomMap, AStationSeenFromBothRoomsHoldsNeither) {
   RoomMap::SetClockForTest(nullptr);
 }
 
+// A base placed 1 deg off level against the devices' tilt for it: the only tilt there is, half of it a bend
+// against the level origin.
+TEST(RoomMap, LevelCheckComparesEachBaseWithTheDevicesTilt) {
+  RoomMap room;
+  room.OnBaseSeen(Config(0x11), {});
+  ASSERT_TRUE(room.EstablishOrigin(0x11, {0.0, 0.0}, 1e-6));
+  room.OnBaseSeen(Config(0x22), {});
+  Eigen::Isometry3d tilted = Pose(3, 0, -2, 0);
+  tilted.linear() = Eigen::AngleAxisd(1.0 * M_PI / 180, Eigen::Vector3d::UnitX()).toRotationMatrix();
+  room.ApplySolved(0x22, tilted, 1e-6, 1e-7, 150, 1e-4);
+  ASSERT_NE(room.Base(0x22), nullptr);
+  for (int i = 0; i < 6; ++i)
+    for (const char* device : {"a", "b"})
+      for (uint32_t serial : {0x11u, 0x22u}) room.OnBaseTilt(serial, device, {0.0, 0.0}, 2.0 * i);
+  const auto checks = room.TiltChecks();
+  ASSERT_EQ(checks.size(), 2u);
+  EXPECT_NEAR(checks[0].offDegrees, 0.0, 1e-6);
+  EXPECT_NEAR(checks[1].offDegrees, 1.0, 1e-6);
+  EXPECT_NEAR(checks[1].bentDegrees, 0.5, 1e-3);
+  EXPECT_EQ(checks[1].devices, 2);
+  EXPECT_EQ(checks[1].samples, 12);
+  room.OnBaseTilt(0x22, "a", {0.0, 0.0}, 11.0);
+  EXPECT_EQ(room.TiltChecks()[1].samples, 12) << "an estimate per device every 2 s";
+  room.Bump(0x22, "test");
+  room.OnBaseTilt(0x22, "a", {0.0, 0.0}, 30.0);
+  EXPECT_EQ(room.TiltChecks().size(), 1u) << "not while it's relearned";
+}
+
 // The level being glided in belongs to the room it was learned in, not to the room switched to.
 TEST(RoomMap, SwitchingRoomsDropsTheLevelBeingGlidedIn) {
   RoomMap::SetClockForTest(&TestClock);

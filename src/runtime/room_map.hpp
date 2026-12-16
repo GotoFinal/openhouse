@@ -158,6 +158,18 @@ class RoomMap {
   void Advance(double time);
   bool RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time = 0,
                         bool inUse = true);
+  // A calibrated, calm device's tilt for its primary base, at the device's time `time`. Only measured: every
+  // kTiltReportEvery the log tells how far each placed base's tilt in the active room is from the devices'.
+  void OnBaseTilt(uint32_t serial, const std::string& device, const std::array<double, 2>& tilt, double time);
+  struct TiltCheck {
+    uint32_t serial = 0;
+    double offDegrees = 0;   // the devices' up against the room's, at this base
+    double bentDegrees = 0;  // the same, less the room's average over its checked bases
+    double devicesApartDegrees = 0;  // the most two devices' averages differ by
+    int samples = 0, devices = 0;
+  };
+  // The active room's placed bases with kMinTiltSamples or more.
+  std::vector<TiltCheck> TiltChecks() const;
   uint32_t Origin() const;
   // A base was knocked (its accelerometer turned, or the solves say so): its pose is
   // relearned from fresh keyframes. The origin is relearned against another placed
@@ -237,6 +249,14 @@ class RoomMap {
     std::map<uint32_t, double> lastLight;  // HostNow()
   };
   std::map<std::string, DeviceLight> deviceLight_;
+  struct TiltSamples {
+    std::map<std::string, std::pair<Eigen::Vector3d, int>> byDevice;  // sum of up in the base's frame, count
+    std::map<std::string, double> sampledAt;  // device time
+  };
+  std::map<std::pair<std::string, uint32_t>, TiltSamples> tiltSamples_;  // (room id, base)
+  double tiltReportAt_ = std::numeric_limits<double>::quiet_NaN();
+  static constexpr double kTiltReportEvery = 30;
+  static constexpr int kMinTiltSamples = 10;
   // Has it where it is now: placed this session, Settling, or the room isn't Stale and the base isn't turned in it.
   // A frozen map claims every base it has.
   bool Claims(const Room& room, uint32_t serial) const;

@@ -10,6 +10,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 
 namespace lh::runtime {
 namespace {
@@ -910,6 +911,7 @@ void RoomMap::Bump(uint32_t serial, const std::string& why) {
     Log(text);
   }
   relearned_.push_back(serial);  // keyframes from before the knock are stale
+  std::erase_if(tiltSamples_, [&](const auto& entry) { return entry.first.second == serial; });
   Changed();
 }
 
@@ -1137,6 +1139,19 @@ void RoomMap::Advance(double time) {
   advanceTime_ = time;
   Room* room = ActiveRoom();
   if (!room || dt <= 0) return;
+  if (!(time - tiltReportAt_ < kTiltReportEvery)) {
+    if (std::isfinite(tiltReportAt_)) {
+      std::string text;
+      for (const auto& c : TiltChecks()) {
+        char part[160];
+        std::snprintf(part, sizeof part, "%s%08X off %.2f, bent %.2f (%d devices %.1f apart, %d estimates)", text.empty() ? "" : "; ",
+                      c.serial, c.offDegrees, c.bentDegrees, c.devices, c.devicesApartDegrees, c.samples);
+        text += part;
+      }
+      if (!text.empty()) Log("Level check, room " + room->id + ", deg: " + text);
+    }
+    tiltReportAt_ = time;
+  }
   for (auto it = solvedTarget_.begin(); it != solvedTarget_.end();) {
     auto found = room->bases.find(it->first);
     if (found == room->bases.end() || found->second.origin) { it = solvedTarget_.erase(it); continue; }
@@ -1262,6 +1277,58 @@ bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& til
   return true;
 }
 
+void RoomMap::OnBaseTilt(uint32_t serial, const std::string& device, const std::array<double, 2>& tilt, double time) {
+  // One estimate per device and base every kSampleEvery: consecutive ones are the same estimate.
+  constexpr double kSampleEvery = 2, kOutlier = 8.0 * 0.017453292519943295;
+  const Room* room = Active();
+  if (!room || frozen_ || Conflicted(serial) || !Claims(*room, serial) || Settling(*room, room->bases.at(serial))) return;
+  auto& samples = tiltSamples_[{room->id, serial}];
+  const auto last = samples.sampledAt.find(device);
+  if (last != samples.sampledAt.end() && time - last->second < kSampleEvery && time >= last->second) return;
+  samples.sampledAt[device] = time;
+  const Eigen::Vector3d up = Leveling(tilt[0], tilt[1], 0).transpose() * Eigen::Vector3d::UnitY();
+  const Eigen::Vector3d upNow = room->bases.at(serial).worldFromBase.rotation().transpose() * Eigen::Vector3d::UnitY();
+  if (std::acos(std::clamp(up.dot(upNow), -1.0, 1.0)) > kOutlier) return;
+  auto& [sum, count] = samples.byDevice.try_emplace(device, Eigen::Vector3d::Zero(), 0).first->second;
+  sum += up;
+  ++count;
+}
+
+std::vector<RoomMap::TiltCheck> RoomMap::TiltChecks() const {
+  constexpr double kDegrees = 57.29577951308232;
+  std::vector<TiltCheck> checks;
+  std::vector<Eigen::Vector2d> horizontal;  // of the devices' up in the world, per check: the tilt, small
+  const Room* room = Active();
+  if (!room) return checks;
+  for (const auto& [serial, base] : room->bases) {
+    const auto found = tiltSamples_.find({room->id, serial});
+    if (found == tiltSamples_.end() || !Claims(*room, serial) || Settling(*room, base)) continue;
+    TiltCheck check;
+    check.serial = serial;
+    Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+    std::vector<Eigen::Vector3d> deviceUps;
+    for (const auto& [device, entry] : found->second.byDevice) {
+      sum += entry.first;
+      check.samples += entry.second;
+      deviceUps.push_back(entry.first.normalized());
+    }
+    if (check.samples < kMinTiltSamples) continue;
+    check.devices = int(deviceUps.size());
+    for (size_t i = 0; i < deviceUps.size(); ++i)
+      for (size_t j = i + 1; j < deviceUps.size(); ++j)
+        check.devicesApartDegrees =
+            std::max(check.devicesApartDegrees, std::acos(std::clamp(deviceUps[i].dot(deviceUps[j]), -1.0, 1.0)) * kDegrees);
+    const Eigen::Vector3d up = base.worldFromBase.rotation() * sum.normalized();
+    check.offDegrees = std::acos(std::clamp(up.y(), -1.0, 1.0)) * kDegrees;
+    horizontal.emplace_back(up.x(), up.z());
+    checks.push_back(check);
+  }
+  if (checks.empty()) return checks;
+  const Eigen::Vector2d mean = std::accumulate(horizontal.begin(), horizontal.end(), Eigen::Vector2d(Eigen::Vector2d::Zero())) / double(horizontal.size());
+  for (size_t i = 0; i < checks.size(); ++i) checks[i].bentDegrees = std::asin(std::min(1.0, (horizontal[i] - mean).norm())) * kDegrees;
+  return checks;
+}
+
 void RoomMap::ResetActive() {
   if (Room* room = ActiveRoom()) {
     room->bases.clear();
@@ -1277,6 +1344,7 @@ void RoomMap::ForgetAll() {
   lastSeen_.clear();
   lastLight_.clear();
   deviceLight_.clear();
+  tiltSamples_.clear();
   lightChoiceAt_ = -1;
   lastObservation_.clear();
   relearned_.clear();
