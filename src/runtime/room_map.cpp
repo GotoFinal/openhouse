@@ -477,6 +477,14 @@ bool RoomMap::Claims(const Room& room, uint32_t serial) const {
   return !Stale(room) && TurnedDegrees(room, serial) < 0;
 }
 
+// Through a doorway a device sees the next room's stations with this room's. Placed here from those views, they
+// merged the rooms (live: three stations chained in from one view of one of them, 4.6 m away, ended 3-6 deg off
+// their accelerometers and their own room was never used again).
+bool RoomMap::ClaimedElsewhere(uint32_t serial) const {
+  const Room* active = Active();
+  return std::ranges::any_of(rooms_, [&](const Room& room) { return &room != active && Claims(room, serial); });
+}
+
 // Visible: its light came in the last kLightVisibleFor seconds or, for a base no device has
 // used the light of, its OOTX in the last kVisibleFor; not at any time this session (then a room
 // once seen was "visible" forever and never left).
@@ -642,7 +650,8 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
   const bool havePrimary = Claims(*room, primary), haveAlt = Claims(*room, alt);
   if (!havePrimary && !haveAlt) return;
   auto addBase = [&](uint32_t serial, const Eigen::Isometry3d& pose, double pv, double rv, uint32_t from) {
-    if (const auto stale = room->bases.find(serial); stale != room->bases.end() && stale->second.origin) return;
+    // One the room has but doesn't claim is the solver's to place again, from more than one view.
+    if (room->bases.contains(serial) || ClaimedElsewhere(serial)) return;
     RoomBase base;
     base.serial = serial;
     keptGravity_.erase(serial);
@@ -921,6 +930,7 @@ void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double
   if (found != room->bases.end() && !found->second.origin && (found->second.relearn || found->second.positionVariance >= 0.01) &&
       keyframes < kMinLocateKeyframes)
     return;
+  if ((found == room->bases.end() || !Claims(*room, serial)) && ClaimedElsewhere(serial)) return;
   if (found != room->bases.end() && !Claims(*room, serial)) {
     if (keyframes < kMinLocateKeyframes) return;
     RoomBase& b = found->second;

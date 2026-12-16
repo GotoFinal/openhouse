@@ -1285,6 +1285,31 @@ TEST(RoomMap, StationsTurnedInARoomAreLearnedInAnother) {
   RoomMap::SetClockForTest(nullptr);
 }
 
+TEST(RoomMap, ADoorwayViewLeavesTheNextRoomsStationsInIt) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto a = WriteTwoRooms();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(a));
+  std::filesystem::remove(a);
+  room.OnBaseSeen(Config(0x11), {});
+  ASSERT_NE(room.Active(), nullptr);
+  const std::string first = room.Active()->id;
+  testNow += 1;
+  room.OnBaseSeen(Config(0x22), {});
+  ASSERT_EQ(room.Active()->id, first);
+  room.Observe("dev", 0x11, 0x22, Pose(4, 0.5, -2, 40).inverse(), 1e-5, 1e-6, 1.0);
+  EXPECT_EQ(room.Base(0x22), nullptr);
+  room.ApplySolved(0x22, Pose(4, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4);
+  EXPECT_EQ(room.Base(0x22), nullptr);
+  testNow += 60;
+  room.OnBaseSeen(Config(0x22), {});
+  ASSERT_NE(room.Active()->id, first);
+  ASSERT_NE(room.Base(0x22), nullptr);
+  EXPECT_TRUE(room.Base(0x22)->origin);
+  EXPECT_EQ(room.Base(0x11), nullptr);
+  RoomMap::SetClockForTest(nullptr);
+}
+
 // The level being glided in belongs to the room it was learned in, not to the room switched to.
 TEST(RoomMap, SwitchingRoomsDropsTheLevelBeingGlidedIn) {
   RoomMap::SetClockForTest(&TestClock);

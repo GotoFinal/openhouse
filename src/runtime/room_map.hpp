@@ -234,6 +234,8 @@ class RoomMap {
   // Has it where it is now: placed this session, Settling, or the room isn't Stale and the base isn't turned in it.
   // A frozen map claims every base it has.
   bool Claims(const Room& room, uint32_t serial) const;
+  // Another room than the active one claims it: it stays that room's.
+  bool ClaimedElsewhere(uint32_t serial) const;
   int VisibleIn(const Room& room, double now) const;
   // Switches to the room claiming serial that's most visible, unless the active room claims it or is visible.
   bool SwitchRoomFor(uint32_t serial, double now);
