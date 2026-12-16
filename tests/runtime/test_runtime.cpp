@@ -1457,7 +1457,7 @@ TEST(RoomMap, LevelCheckComparesEachBaseWithTheDevicesTilt) {
   tilted.linear() = Eigen::AngleAxisd(1.0 * M_PI / 180, Eigen::Vector3d::UnitX()).toRotationMatrix();
   room.ApplySolved(0x22, tilted, 1e-6, 1e-7, 150, 1e-4);
   ASSERT_NE(room.Base(0x22), nullptr);
-  for (int i = 0; i < 6; ++i)
+  for (int i = 0; i < 10; ++i)
     for (const char* device : {"a", "b"})
       for (uint32_t serial : {0x11u, 0x22u}) room.OnBaseTilt(serial, device, {0.0, 0.0}, 2.0 * i);
   const auto checks = room.TiltChecks();
@@ -1466,9 +1466,13 @@ TEST(RoomMap, LevelCheckComparesEachBaseWithTheDevicesTilt) {
   EXPECT_NEAR(checks[1].offDegrees, 1.0, 1e-6);
   EXPECT_NEAR(checks[1].bentDegrees, 0.5, 1e-3);
   EXPECT_EQ(checks[1].devices, 2);
-  EXPECT_EQ(checks[1].samples, 12);
-  room.OnBaseTilt(0x22, "a", {0.0, 0.0}, 11.0);
-  EXPECT_EQ(room.TiltChecks()[1].samples, 12) << "an estimate per device every 2 s";
+  EXPECT_EQ(checks[1].samples, 20);
+  room.OnBaseTilt(0x22, "a", {0.0, 0.0}, 19.0);
+  EXPECT_EQ(room.TiltChecks()[1].samples, 20) << "an estimate per device every 2 s";
+  const auto bends = room.TiltBends();
+  ASSERT_EQ(bends.size(), 1u);
+  EXPECT_NEAR(bends[0].degrees, 1.0, 1e-3);
+  EXPECT_EQ(bends[0].devices, 2);
   room.Bump(0x22, "test");
   room.OnBaseTilt(0x22, "a", {0.0, 0.0}, 30.0);
   EXPECT_EQ(room.TiltChecks().size(), 1u) << "not while it's relearned";

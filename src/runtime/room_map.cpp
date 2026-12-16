@@ -1148,6 +1148,11 @@ void RoomMap::Advance(double time) {
                       c.serial, c.offDegrees, c.bentDegrees, c.devices, c.devicesApartDegrees, c.samples);
         text += part;
       }
+      for (const auto& bend : TiltBends()) {
+        char part[120];
+        std::snprintf(part, sizeof part, "; %08X to %08X bent %.2f (%d devices on both)", bend.a, bend.b, bend.degrees, bend.devices);
+        text += part;
+      }
       if (!text.empty()) Log("Level check, room " + room->id + ", deg: " + text);
     }
     tiltReportAt_ = time;
@@ -1327,6 +1332,35 @@ std::vector<RoomMap::TiltCheck> RoomMap::TiltChecks() const {
   const Eigen::Vector2d mean = std::accumulate(horizontal.begin(), horizontal.end(), Eigen::Vector2d(Eigen::Vector2d::Zero())) / double(horizontal.size());
   for (size_t i = 0; i < checks.size(); ++i) checks[i].bentDegrees = std::asin(std::min(1.0, (horizontal[i] - mean).norm())) * kDegrees;
   return checks;
+}
+
+std::vector<RoomMap::TiltBend> RoomMap::TiltBends() const {
+  std::vector<TiltBend> bends;
+  const Room* room = Active();
+  if (!room) return bends;
+  // Per base: each device's up in the world, if it has enough estimates.
+  std::vector<std::pair<uint32_t, std::map<std::string, Eigen::Vector3d>>> ups;
+  for (const auto& [serial, base] : room->bases) {
+    const auto found = tiltSamples_.find({room->id, serial});
+    if (found == tiltSamples_.end() || !Claims(*room, serial) || Settling(*room, base)) continue;
+    auto& byDevice = ups.emplace_back(serial, std::map<std::string, Eigen::Vector3d>{}).second;
+    for (const auto& [device, entry] : found->second.byDevice)
+      if (entry.second >= kMinTiltSamples) byDevice[device] = base.worldFromBase.rotation() * entry.first.normalized();
+  }
+  for (size_t i = 0; i < ups.size(); ++i)
+    for (size_t j = i + 1; j < ups.size(); ++j) {
+      Eigen::Vector2d sum = Eigen::Vector2d::Zero();
+      int devices = 0;
+      for (const auto& [device, upA] : ups[i].second) {
+        const auto upB = ups[j].second.find(device);
+        if (upB == ups[j].second.end()) continue;
+        sum += Eigen::Vector2d(upA.x() - upB->second.x(), upA.z() - upB->second.z());
+        ++devices;
+      }
+      if (devices == 0) continue;
+      bends.push_back({ups[i].first, ups[j].first, std::asin(std::min(1.0, (sum / devices).norm())) * 57.29577951308232, devices});
+    }
+  return bends;
 }
 
 void RoomMap::ResetActive() {

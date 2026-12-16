@@ -170,6 +170,14 @@ class RoomMap {
   };
   // The active room's placed bases with kMinTiltSamples or more.
   std::vector<TiltCheck> TiltChecks() const;
+  // Two placed bases of the active room that one device has kMinTiltSamples for each: the tilt between them by the
+  // devices against the room's, a device's own accelerometer error cancelling out.
+  struct TiltBend {
+    uint32_t a = 0, b = 0;
+    double degrees = 0;
+    int devices = 0;
+  };
+  std::vector<TiltBend> TiltBends() const;
   uint32_t Origin() const;
   // A base was knocked (its accelerometer turned, or the solves say so): its pose is
   // relearned from fresh keyframes. The origin is relearned against another placed
