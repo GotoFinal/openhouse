@@ -1,3 +1,36 @@
+Disclaimer: This fork is part of my Linux/VR setup to make it usable compared to my old Windows setup. Most fixes are designed to only work for me and my setup and to integrate with my other forks. Use at your own risk and expect it to not work for your needs. A lot of code is AI slop mess. My goal is to clean it up, commit by commit, and push upstream so that hopefully one day I don't need to have half of KDE and the VR stack forked just to make the system usable.  
+My setup: Fedora, KDE, Nvidia. VR: BSB2. Mostly default setups.  
+You can find full details on my current VR setup here: https://github.com/GotoFinal/linux-vr-setup
+
+I have 2 rooms that are mostly un-connected via basestations, but sometimes i can be visible to both for split second. So this fork optimizes for that and fixes some extra issues. 
+
+## List of changes
+
+### Walking between rooms
+
+- **Faster room switching.** So that devices switch to new basestations in around 2 seconds and not 20.
+- **Choose the room by the devices in use.** If you had your trackers charging in one room, they could keep that room active, breaking the whole tracking. So devices that don't move at all are excluded - they are still tracked so being super-still should not cause any issues, but they can't keep wrong room active.
+- **Reacquire a device when changing room.** They now reacquire after 1 s once a base of the active room is well lit, before there was a chance the tracker would stay confused forever trying to find the old room.
+- **Drop the level under way when switching rooms.** The level being glided in for the previous room was kept after a switch, which tilted the new room toward the old room's origin.
+
+### Keeping the two rooms' stations apart
+
+- A bunch of changes focused on not merging separate rooms that nearly never see the same devices at the same time. So a short glimpse won't merge the rooms as this can cause issues with current approach of open house trying to keep single origin etc. It will still be merged after a minute if more than 1 device can be seen.
+
+### Levelling the view
+
+- **Level the room from moving devices.** A device lying still can't tell its accelerometer's error from the room's tilt often causing only more drift in the system.
+- **Level SteamVR's frame at once in a room whose stations moved.** Old code seems to limit the correction to 0.5 deg/s, if some station was moved or just remembered wrong, this takes way too long time for very large error. A room more than 5 deg off is now levelled at once after a second, with extra check at 10 seconds.
+- **Keep each room's level when walking between rooms.** The level fix was decided again on every room change, so every change tilted the view again. It is now remembered per room for the session and restored at once.
+- **Level command.** Manual leveling button, mostly for testing, never had to use it after my changes so far.
+
+### Diagnostics and replays
+
+- Some extra logs to understand the tilt and gravity differences, especially across 2 rooms. 
+- Use session clock for replays instead of wall one for higher accuracy.
+
+---
+
 <div align="center">
 
 <img src="tools/horrible-logo-to-be-replaced.svg" alt="openhouse logo" width="128">
