@@ -634,6 +634,81 @@ TEST(RoomMap, LevelSettlesOnceItStopsChanging) {
   EXPECT_TRUE(imported.LevelSettled());
 }
 
+// A tracker put down was 3 to 8 deg off the moving devices for the room's origin, by the station it saw.
+TEST(RoomMap, ADeviceLyingStillLevelsTheRoomOnlyUntilAMovingOneDoes) {
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1.5e-4));
+  const auto pitchOf = [](const RoomMap& r) { return std::abs(std::asin(std::clamp(-r.Base(1)->worldFromBase.rotation()(1, 2), -1.0, 1.0))); };
+  const double still = 9 * kRadiansPerDegree;
+  double t = 100;
+  for (; t < 220; t += 0.01) { room.Advance(t); room.RefineOriginTilt(1, {still, 0}, 1e-6, t, false, "still"); }
+  EXPECT_NEAR(pitchOf(room), still, 0.05 * kRadiansPerDegree);
+  EXPECT_EQ(room.Base(1)->levelSamples, 0);
+  EXPECT_FALSE(room.LevelSettled());
+  for (; t < 230; t += 0.01) {
+    room.Advance(t);
+    room.RefineOriginTilt(1, {still, 0}, 1e-6, t, false, "still");
+    room.RefineOriginTilt(1, {0.0, 0}, 1e-6, t, true, "worn");
+  }
+  EXPECT_LT(pitchOf(room), 0.05 * kRadiansPerDegree);
+  const int samples = room.Base(1)->levelSamples;
+  EXPECT_GT(samples, 0);
+  for (; t < 500; t += 0.01) { room.Advance(t); room.RefineOriginTilt(1, {still, 0}, 1e-6, t, false, "still"); }
+  EXPECT_EQ(room.Base(1)->levelSamples, samples);
+  EXPECT_LT(pitchOf(room), 0.05 * kRadiansPerDegree);
+}
+
+TEST(RoomMap, TheLevelIsTheMiddleOfTheDevicesEstimates) {
+  const auto pitchOf = [](const RoomMap& r) { return std::abs(std::asin(std::clamp(-r.Base(1)->worldFromBase.rotation()(1, 2), -1.0, 1.0))); };
+  const double still = 10 * kRadiansPerDegree, moving = 1 * kRadiansPerDegree;
+  RoomMap three;
+  three.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(three.EstablishOrigin(1, {0.0, 0.0}, 1.5e-4));
+  for (double t = 100; t < 160; t += 0.01) {
+    three.Advance(t);
+    three.RefineOriginTilt(1, {still, 0}, 1e-6, t, true, "still");
+    three.RefineOriginTilt(1, {moving, 0}, 1e-6, t, true, "left");
+    three.RefineOriginTilt(1, {moving + 0.002, 0}, 1e-6, t, true, "right");
+  }
+  EXPECT_NEAR(pitchOf(three), moving, 0.003);
+  RoomMap two;
+  two.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(two.EstablishOrigin(1, {0.0, 0.0}, 1.5e-4));
+  for (double t = 100; t < 160; t += 0.01) {
+    two.Advance(t);
+    two.RefineOriginTilt(1, {still, 0}, 1e-6, t, true, "still");
+    two.RefineOriginTilt(1, {moving, 0}, 1e-6, t, true, "moving");
+  }
+  EXPECT_NEAR(pitchOf(two), moving, 1e-4) << "the one nearer the origin's own level";
+}
+
+TEST(RoomMap, AStationTheRoomIsSureOfLevelsItToo) {
+  const double tilt = 2 * kRadiansPerDegree;
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1.5e-4));
+  room.OnBaseSeen(Config(2), {});
+  const Eigen::Isometry3d at = Pose(3, 0.5, -2, 40);
+  room.ApplySolved(2, at, 1e-6, 1e-7, 12, 1e-4);
+  ASSERT_NE(room.Base(2), nullptr);
+  ASSERT_FALSE(RoomMap::Locked(*room.Base(2)));
+  const auto turned = [&] { return Eigen::AngleAxisd(room.Base(1)->worldFromBase.rotation()).angle(); };
+  double t = 100;
+  for (; t < 130; t += 0.01) {
+    room.Advance(t);
+    room.RefineOriginTilt(2, {tilt, 0}, 1e-6, t, true, "dev");
+  }
+  EXPECT_EQ(turned(), 0.0);
+  room.ApplySolved(2, at, 1e-6, 1e-7, 150, 1e-4);
+  ASSERT_TRUE(RoomMap::Locked(*room.Base(2)));
+  for (; t < 160; t += 0.01) {
+    room.Advance(t);
+    room.RefineOriginTilt(2, {tilt, 0}, 1e-6, t, true, "dev");
+  }
+  EXPECT_NEAR(turned(), tilt, 1e-4);
+}
+
 TEST(RoomMap, KeepsA2StationsChannelAcrossARestart) {
   RoomMap room;
   BaseConfig config = Config(7);
@@ -714,6 +789,41 @@ TEST(RoomMap, LockedBaseMovesOnlyWhenBumped) {
   EXPECT_FALSE(RoomMap::Locked(*room.Base(2)));
   room.ApplySolved(2, away, 1e-6, 1e-7, 80, 1e-4);  // re-placed from enough keyframes (>= 40, 80 from one device)
   EXPECT_NEAR(room.Base(2)->worldFromBase.translation().x(), away.translation().x(), 1e-6);
+}
+
+// Stations relearned together can be tied to the rest of the room by each other alone, and a solve then turns them as
+// one. Their accelerometers say they didn't turn.
+TEST(RoomMap, StationsRelearnedTogetherAreNotPlacedOffTheirAccelerometers) {
+  RoomMap room;
+  BaseDynamicState level;
+  level.accelDir = {0.f, 1.f, 0.f};
+  room.OnBaseSeen(Config(1), level);
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseSeen(Config(2), level);
+  room.OnBaseSeen(Config(3), level);
+  const Eigen::Isometry3d at2 = Pose(3, 0.5, -2, 40), at3 = Pose(-3, 0.5, -2, -40);
+  room.ApplySolved(2, at2, 1e-6, 1e-7, 150, 1e-4);
+  room.ApplySolved(3, at3, 1e-6, 1e-7, 150, 1e-4);
+  const auto tilted = [](double degrees, const Eigen::Isometry3d& pose) {
+    return Eigen::AngleAxisd(degrees * kRadiansPerDegree, Eigen::Vector3d::UnitX()) * pose;
+  };
+  room.Bump(2, "test");
+  room.Bump(3, "test");
+  for (int i = 0; i < 3; ++i) room.ApplySolved(2, tilted(20, at2), 1e-6, 1e-7, 20, 1e-4);
+  EXPECT_TRUE(room.Base(2)->worldFromBase.isApprox(at2, 1e-9));
+  room.ApplySolved(2, tilted(20, at2), 1e-6, 1e-7, 80, 1e-4);
+  EXPECT_TRUE(room.Base(2)->worldFromBase.isApprox(at2, 1e-9));
+  room.ApplySolved(2, tilted(5, at2), 1e-6, 1e-7, 80, 1e-4);
+  EXPECT_TRUE(room.Base(2)->worldFromBase.isApprox(tilted(5, at2), 1e-9));
+  // One that isn't being relearned, or is relearned alone, is where the light puts it: its accelerometer's reading may
+  // be from before it was turned.
+  for (int i = 0; i < 3; ++i) room.ApplySolved(2, tilted(20, at2), 1e-6, 1e-7, 20, 1e-4);
+  EXPECT_TRUE(room.Base(2)->worldFromBase.isApprox(tilted(20, at2), 1e-9));
+  room.Bump(2, "test");
+  room.ApplySolved(2, at2, 1e-6, 1e-7, 80, 1e-4);
+  ASSERT_TRUE(room.Base(2)->worldFromBase.isApprox(at2, 1e-9));
+  room.ApplySolved(3, tilted(20, at3), 1e-6, 1e-7, 80, 1e-4);
+  EXPECT_TRUE(room.Base(3)->worldFromBase.isApprox(tilted(20, at3), 1e-9));
 }
 
 // A base's gravity at the first start of a day differs a little from the one saved warm the session
@@ -2037,6 +2147,27 @@ TEST(DeviceRecovery, InUseWhileMovedLately) {
   s.accel = {0, 9.81, 0};
   DeviceTrackerTestAccess::Imu(tracker, s);
   EXPECT_FALSE(tracker.InUse()) << "put down for good";
+}
+
+TEST(DeviceRecovery, MovingOnlyWhileItMoves) {
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+  RoomMap room;
+  DeviceTracker tracker("LHR-HANDLED", model, &room);
+  ImuSample s;
+  s.accel = {0, 9.81, 0};
+  for (s.time = 1.0; s.time < 2.0; s.time += 0.01) DeviceTrackerTestAccess::Imu(tracker, s);
+  EXPECT_FALSE(tracker.Moving());
+  s.accel = {0.5, 9.9, 0.2};
+  DeviceTrackerTestAccess::Imu(tracker, s);
+  EXPECT_TRUE(tracker.Moving());
+  s.accel = {0, 9.81, 0};
+  for (; s.time < 6.0; s.time += 0.01) DeviceTrackerTestAccess::Imu(tracker, s);
+  EXPECT_FALSE(tracker.Moving()) << "put down 4 s ago";
+  EXPECT_TRUE(tracker.InUse());
 }
 
 TEST(DeviceRecovery, InvalidImuCalibrationIsNeverCarriedOver) {

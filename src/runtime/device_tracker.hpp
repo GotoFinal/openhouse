@@ -108,6 +108,9 @@ class DeviceTracker {
   // Worn or held: clearly moved in the last kInUseFor, or kChargingInUseFor while charging. The room choice goes by
   // these devices' light only: a tracker left in another room lies still there.
   bool InUse() const;
+  // Moved since the room's level was last sampled: the level comes from these devices (RoomMap::RefineOriginTilt).
+  // A tracker handled for 3 s counted as in use for two minutes, and levelled the room from where it was put down.
+  bool Moving() const;
   void SetSmoothing(double position, double rotation) {
     smoothPosition_ = std::max(0.0, position);
     smoothRotation_ = std::max(0.0, rotation);
@@ -251,6 +254,7 @@ class DeviceTracker {
   static constexpr double kInUseFor = 120;
   // A controller played with on its charging cable keeps moving; a device put on a charger stops counting this soon.
   static constexpr double kChargingInUseFor = 10;
+  static constexpr double kMovingFor = 2;
   uint64_t framesHandled_ = 0;
   // Light diagnostics, logged as a summary (LogLightDiagnostics): what became of each light frame handed to
   // the filter, how far behind the IMU the light was, and how long a processing pass took. For tracking that

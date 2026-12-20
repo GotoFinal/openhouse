@@ -11,6 +11,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 
 namespace lh::runtime {
 namespace {
@@ -452,14 +453,18 @@ void RoomMap::OnBaseLight(uint32_t serial, const std::string& device, bool inUse
 // rooms, one room's stations 20 deg off their accelerometers and the other's within 3.5.
 double RoomMap::TurnedDegrees(const Room& room, uint32_t serial) const {
   const auto base = room.bases.find(serial);
+  if (base == room.bases.end()) return -1;
+  const auto off = TiltOffAccelerometer(serial, base->second.worldFromBase);
+  return off && *off > kStaleRad ? *off * kDegreesPerRadian : -1;
+}
+
+std::optional<double> RoomMap::TiltOffAccelerometer(uint32_t serial, const Eigen::Isometry3d& worldFromBase) const {
   const auto config = configs_.find(serial);
-  if (base == room.bases.end() || config == configs_.end()) return -1;
+  if (config == configs_.end()) return std::nullopt;
   const auto& g = config->second.second.accelDir;
   const Eigen::Vector3d up(g[0], g[1], g[2]);
-  if (up.norm() < 0.5) return -1;  // no accelerometer reading
-  const Eigen::Vector3d upWorld = base->second.worldFromBase.rotation() * up.normalized();
-  const double off = std::acos(std::clamp(upWorld.y(), -1.0, 1.0));
-  return off > kStaleRad ? off * kDegreesPerRadian : -1;
+  if (up.norm() < 0.5) return std::nullopt;
+  return std::acos(std::clamp((worldFromBase.rotation() * up.normalized()).y(), -1.0, 1.0));
 }
 
 // Being relearned or knocked in the active room: its stored pose is on its way out, and it stays the room's.
@@ -590,7 +595,8 @@ void RoomMap::CreateRoom(const std::string& why) {
 void RoomMap::ResetLevel() {
   levelTarget_.reset();
   levelUp_.reset();
-  levelSampleAt_ = levelTime_ = levelTargetAt_ = std::numeric_limits<double>::quiet_NaN();
+  levelOffers_.clear();
+  levelSampleAt_ = levelTime_ = levelTargetAt_ = inUseLevelAt_ = std::numeric_limits<double>::quiet_NaN();
   levelled_ = false;
   solvedTarget_.clear();
   originRelearn_ = false;
@@ -616,7 +622,7 @@ void RoomMap::SetOotxFrame(uint32_t serial, const std::vector<uint8_t>& frame) {
 void RoomMap::SetConflictedBases(std::set<uint32_t> bases) {
   if (bases == conflictedBases_) return;
   for (uint32_t serial : bases) solvedTarget_.erase(serial);
-  if (bases.contains(Origin())) { levelTarget_.reset(); levelUp_.reset(); }
+  if (bases.contains(Origin())) { levelTarget_.reset(); levelUp_.reset(); levelOffers_.clear(); }
   conflictedBases_ = std::move(bases);
   ++revision_;
   ++bumps_;  // Discard room solves that used observations from before the conflict.
@@ -908,6 +914,7 @@ void RoomMap::Bump(uint32_t serial, const std::string& why) {
     b.observations = 0;
     b.inconsistent = 0;
     b.farSolves = 0;
+    b.tiltedSolves = 0;
     solvedTarget_.erase(serial);
     char text[200];
     std::snprintf(text, sizeof text, "Base %08X knocked (%s): relearning its pose", serial, why.c_str());
@@ -1049,6 +1056,19 @@ void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double
     b.solved = true;
     Changed();
   }
+  // Stations relearned together can be tied to the rest of the room by each other alone, and a solve then turns
+  // them as one. Their accelerometers don't turn with them.
+  const auto tilt = b.relearn ? TiltOffAccelerometer(serial, pose) : std::nullopt;
+  if (tilt && *tilt > kStaleRad &&
+      std::ranges::any_of(room->bases, [&](const auto& other) { return other.first != serial && other.second.relearn; })) {
+    if (b.tiltedSolves++ == 0) {
+      std::snprintf(text, sizeof text, "Room solver: base %08X %.1f deg off its accelerometer, another relearned with it: not placed there",
+                    serial, *tilt * kDegreesPerRadian);
+      Log(text);
+    }
+    return;
+  }
+  b.tiltedSolves = 0;
   // Bumped: the first confident solve from fresh keyframes is the base's new place.
   // From enough of the room to stand on: live, re-places from 1-8 keyframes locked
   // again at once and the next knock followed.
@@ -1171,13 +1191,18 @@ bool RoomMap::LevelSettled() const {
   return false;
 }
 
-bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time) {
+bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time, bool moving,
+                               const std::string& device) {
   constexpr double kLevelSlew = 0.05 * kRadiansPerDegree, kFirstLevelSlew = 2.0 * kRadiansPerDegree;  // rad/s
   Room* room = ActiveRoom();
   if (!room || frozen_ || Conflicted(serial) || !Claims(*room, serial)) return false;
-  auto found = room->bases.find(serial);
-  if (!found->second.origin) return false;
-  RoomBase& origin = found->second;
+  const RoomBase& from = room->bases.at(serial);
+  const auto originEntry = std::ranges::find_if(room->bases, [](const auto& entry) { return entry.second.origin; });
+  if (originEntry == room->bases.end()) return false;
+  RoomBase& origin = originEntry->second;
+  // Another station's tilt tells the origin's only through its place in the room, which has to be sure.
+  if (!from.origin && (Settling(*room, from) || !Locked(from))) return false;
+  const Eigen::Matrix3d originFromBase = origin.worldFromBase.rotation().transpose() * from.worldFromBase.rotation();
   // The room's level is the average of the devices' estimates of the origin's tilt, over time and over
   // devices, not the surest one. A device's estimate wanders 1.5-4 deg within a session (its accelerometer's
   // error shows in it differently as it's held one way or another) while the devices' averages agree to about
@@ -1198,39 +1223,68 @@ bool RoomMap::RefineOriginTilt(uint32_t serial, const std::array<double, 2>& til
   // off, so a level still being learned takes more.
   constexpr double kOutlierSettled = 3.0 * kRadiansPerDegree, kOutlierLearning = 8.0 * kRadiansPerDegree;
   const Eigen::Vector3d upNow = origin.worldFromBase.rotation().transpose() * Eigen::Vector3d::UnitY();
-  const Eigen::Vector3d upEstimate = Leveling(tilt[0], tilt[1], 0).transpose() * Eigen::Vector3d::UnitY();
+  const Eigen::Vector3d upEstimate = originFromBase * Leveling(tilt[0], tilt[1], 0).transpose() * Eigen::Vector3d::UnitY();
   const double off = std::acos(std::clamp((levelUp_ ? *levelUp_ : upNow).dot(upEstimate), -1.0, 1.0));
   const bool outlier = off > (origin.levelSamples >= kSettledSamples ? kOutlierSettled : kOutlierLearning) &&
                        origin.levelSamples > 0;   // (the first device level replaces the accelerometer's, whatever it is)
-  if (tiltVariance < kUnconverged && !outlier && !(advanceTime_ - levelSampleAt_ < kSampleEvery)) {
+  // A device lying still can't tell its accelerometer's error from the origin's tilt: a tracker on a bed was
+  // 1.7 deg off the moving devices, and one put down elsewhere 3 and 8 deg off through two other stations. It
+  // levels a room no moving device has and no device in use is in (a single tracker used to calibrate another
+  // headset), counts for nothing there, and is replaced by the first moving one: counted, its estimates settled
+  // the level where it lay and kept every moving device's out as an outlier.
+  const bool usable = tiltVariance < kUnconverged && !outlier;
+  if (usable && moving) {
+    if (!(advanceTime_ - inUseLevelAt_ < kInUseLevelFor)) levelOffers_.clear();
+    inUseLevelAt_ = advanceTime_;
+  }
+  const bool movingLevels = advanceTime_ - inUseLevelAt_ < kInUseLevelFor;
+  const bool offered = usable && (moving || (!movingLevels && origin.levelSamples == 0 && Votes(*room, nullptr, HostNow()) == 0));
+  // The first level waits for the other devices' offers, to have something to compare.
+  if (offered && origin.levelSamples == 0 && levelOffers_.empty()) levelSampleAt_ = advanceTime_;
+  if (offered) levelOffers_.insert_or_assign(device, LevelOffer{upEstimate, advanceTime_});
+  if (offered && !(advanceTime_ - levelSampleAt_ < kSampleEvery)) {
     levelSampleAt_ = advanceTime_;
-    const int n = std::min(origin.levelSamples + 1, kMaxSamples);
+    // A device can hold a wrong estimate as converged: the one nearest the other devices' is taken and, of two,
+    // the one nearer the level.
+    std::erase_if(levelOffers_, [&](const auto& offer) { return offer.first != device && !(advanceTime_ - offer.second.at < kSampleEvery); });
+    const auto apart = [](const Eigen::Vector3d& a, const Eigen::Vector3d& b) { return std::acos(std::clamp(a.dot(b), -1.0, 1.0)); };
+    const Eigen::Vector3d level = levelUp_ ? *levelUp_ : upNow;
+    const Eigen::Vector3d upMiddle = std::ranges::min_element(levelOffers_, {}, [&](const auto& offer) {
+      const double fromOthers = std::transform_reduce(levelOffers_.begin(), levelOffers_.end(), 0.0, std::plus{}, [&](const auto& other) {
+        return other.first == offer.first ? 0.0 : apart(offer.second.up, other.second.up);
+      });
+      return std::pair(fromOthers, apart(offer.second.up, level));
+    })->second.up;
+    levelOffers_.clear();
+    const int n = moving ? std::min(origin.levelSamples + 1, kMaxSamples) : 0;
     // Averaged as the world's up seen from the origin (its base frame): only the tilt. A whole rotation
     // averaged toward the estimate's (heading 0) turned a stored room's heading too, ~1 deg a sample.
     const Eigen::Matrix3d now = origin.worldFromBase.rotation();
     if (origin.levelSamples == 0) {
-      levelUp_ = upEstimate;
+      levelUp_ = upMiddle;
     } else {
       if (!levelUp_) levelUp_ = Eigen::Vector3d(now.transpose() * Eigen::Vector3d::UnitY());   // a stored level
-      levelUp_ = (*levelUp_ + (upEstimate - *levelUp_) / double(n)).normalized();
+      levelUp_ = (*levelUp_ + (upMiddle - *levelUp_) / double(n)).normalized();
     }
     // The least turn of the room that makes that direction the world's up (its heading stays).
     const Eigen::Matrix3d next = Eigen::Quaterniond::FromTwoVectors(now * *levelUp_, Eigen::Vector3d::UnitY()).toRotationMatrix() * now;
     // The variance only while the level is learned: the filters take it as the recorded tilt's, and a settled
     // room's changing with every sample changed tracking in replays though the level moved 0.001 deg.
-    if (origin.levelSamples < kSettledSamples) origin.rotationVariance = std::max(kSampleVariance / n, 1e-7);
+    if (origin.levelSamples < kSettledSamples) origin.rotationVariance = std::max(kSampleVariance / std::max(n, 1), 1e-7);
     origin.levelSamples = n;
+    if (n == 1) levelled_ = false;
     const double moved = levelTarget_ ? Eigen::AngleAxisd(next * levelTarget_->transpose()).angle()
                                       : Eigen::AngleAxisd(next * origin.worldFromBase.rotation().transpose()).angle();
     // Under kApplyMin from the room's level, nothing to turn: the average goes on in levelUp_, and the bases
     // aren't touched (turning them by thousandths of a degree changed tracking in replays).
     constexpr double kApplyMin = 0.05 * kRadiansPerDegree;
-    if (levelTarget_ || moved >= kApplyMin || origin.levelSamples < kSettledSamples) levelTarget_ = next;
+    if (levelTarget_ || moved >= kApplyMin || (moving && n < kSettledSamples)) levelTarget_ = next;
     if (moved > kNewLevel) {
       levelTargetAt_ = advanceTime_;
       char text[200];
-      std::snprintf(text, sizeof text, "Re-levelling room %s from %08X tilt by %.2f deg (%d estimates)%s", room->id.c_str(), serial,
-                    moved * kDegreesPerRadian, n, levelled_ ? " (gradually)" : "");
+      std::snprintf(text, sizeof text, "Re-levelling room %s from %08X tilt by %.2f deg (%s)%s", room->id.c_str(), serial,
+                    moved * kDegreesPerRadian, n ? (std::to_string(n) + " estimates").c_str() : "a device lying still",
+                    levelled_ ? " (gradually)" : "");
       Log(text);
     }
   }

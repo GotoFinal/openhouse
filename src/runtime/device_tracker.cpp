@@ -822,8 +822,8 @@ void DeviceTracker::SyncRoom() {
   // has a device's level, refining it goes on as before (held back there too, the level stopped
   // following the devices, and tracking in a stored room got worse).
   if (calibrated && calibratedAt_ == 0) calibratedAt_ = Now();
-  if (calibrated && !imuDisabled_ && primary == room_->Origin()) {
-    const RoomBase* origin = room_->Base(primary);
+  if (calibrated && !imuDisabled_ && (primary == room_->Origin() || Now() - acquiredAt_ >= kLevelAfter)) {
+    const RoomBase* origin = room_->Base(room_->Origin());
     // Exactly the accelerometer's (or SteamVR's) variance: no device has levelled it yet. A room
     // loosened later (a base power-cycled, relearned) isn't a first level.
     const bool firstLevel = origin && std::abs(origin->rotationVariance - RoomMap::kImportedLevelVariance) < 1e-9;
@@ -832,9 +832,9 @@ void DeviceTracker::SyncRoom() {
     // (The room still turns toward its level every call: it glides.)
     constexpr double kCalmTurn = 0.5;   // rad/s, ~30 deg/s
     const bool calm = std::sqrt(f.x[13] * f.x[13] + f.x[14] * f.x[14] + f.x[15] * f.x[15]) < kCalmTurn;
-    if (!firstLevel) room_->RefineOriginTilt(primary, {f.x[16], f.x[17]}, calm ? f.P(16, 16) : 1.0, filter_->Time());
+    if (!firstLevel) room_->RefineOriginTilt(primary, {f.x[16], f.x[17]}, calm ? f.P(16, 16) : 1.0, filter_->Time(), Moving(), id_);
     else if (Now() - calibratedAt_ >= kLevelAfter)
-      room_->RefineOriginTilt(primary, {f.x[16], f.x[17]}, std::max(f.P(16, 16), kTiltFloor), filter_->Time());
+      room_->RefineOriginTilt(primary, {f.x[16], f.x[17]}, std::max(f.P(16, 16), kTiltFloor), filter_->Time(), Moving(), id_);
   }
   // Room-solver bases are the joint estimate from every device: keep the filter's
   // alternate-base states on them where the room knows better. Also when the filter
@@ -1443,6 +1443,8 @@ bool DeviceTracker::InUse() const {
   const double still = Now() - lastMovedAt_;
   return charging_ ? still < kChargingInUseFor : imuDisabled_ || still < kInUseFor;
 }
+
+bool DeviceTracker::Moving() const { return Now() - lastMovedAt_ < kMovingFor; }
 
 // Physically still (lying on a bed or a desk, standing in a charger): the gyro, less
 // the filter's bias, below ~0.9 deg/s and the accelerometer within 0.04 m/s^2 of its

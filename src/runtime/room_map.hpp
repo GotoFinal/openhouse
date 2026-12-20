@@ -37,11 +37,12 @@ struct RoomBase {
   std::optional<int> resetCount;  // OOTX sys_unlock_count when located
   int inconsistent = 0;           // consecutive observations disagreeing with the map (Observe)
   int farSolves = 0;              // consecutive room solves far off the map (ApplySolved)
+  int tiltedSolves = 0;           // consecutive room solves not taken for tilting it off its accelerometer (ApplySolved)
   bool solved = false;            // pose owned by the room solver (no filter blending)
   bool relearn = false;           // bumped this session: the next confident solve is taken whole
   bool placedThisSession = false; // by the light: the room has it there, whatever its accelerometer says
   uint32_t epoch = 0;             // bumps each time the base is re-placed (moved, knocked): devices resync
-  int levelSamples = 0;           // origin: device tilt estimates averaged into the room's level (RefineOriginTilt)
+  int levelSamples = 0;           // origin: moving devices' tilt estimates averaged into the room's level (RefineOriginTilt)
 };
 
 struct Room {
@@ -158,7 +159,8 @@ class RoomMap {
   // re-levels the whole room once the variance is clearly lower.
   // Moves bases toward their latest room-solver poses, rate-limited (session time).
   void Advance(double time);
-  bool RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time = 0);
+  bool RefineOriginTilt(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance, double time = 0,
+                        bool moving = true, const std::string& device = {});
   uint32_t Origin() const;
   // A base was knocked (its accelerometer turned, or the solves say so): its pose is
   // relearned from fresh keyframes. The origin is relearned against another placed
@@ -213,6 +215,8 @@ class RoomMap {
   void CheckOriginReset(Room& room, RoomBase& origin, const BaseDynamicState& dynamic);
   // Its accelerometer more than kStaleRad off its pose in the room; in degrees, < 0 if not.
   double TurnedDegrees(const Room& room, uint32_t serial) const;
+  // How far a pose leaves the station's accelerometer off the world's up, in radians; none without a reading.
+  std::optional<double> TiltOffAccelerometer(uint32_t serial, const Eigen::Isometry3d& worldFromBase) const;
   bool Settling(const Room& room, const RoomBase& base) const;
   // Its origin turned: the room is kept, unused.
   bool Stale(const Room& room) const;
@@ -265,7 +269,14 @@ class RoomMap {
   std::optional<Eigen::Matrix3d> levelTarget_;  // where RefineOriginTilt is turning the room
   double levelTargetAt_ = std::numeric_limits<double>::quiet_NaN();  // when it was last set
   double levelSampleAt_ = std::numeric_limits<double>::quiet_NaN();  // when an estimate was last averaged in
+  double inUseLevelAt_ = std::numeric_limits<double>::quiet_NaN();   // when a moving device last offered one
+  static constexpr double kInUseLevelFor = 120;
   std::optional<Eigen::Vector3d> levelUp_;  // the averaged up, in the origin's base frame
+  struct LevelOffer {
+    Eigen::Vector3d up;
+    double at;
+  };
+  std::map<std::string, LevelOffer> levelOffers_;  // each device's latest usable estimate of the origin's up
   double levelTime_ = std::numeric_limits<double>::quiet_NaN(), advanceTime_ = std::numeric_limits<double>::quiet_NaN();
   std::map<uint32_t, Eigen::Isometry3d> solvedTarget_;
   bool levelled_ = false;  // the session's first level is applied at once
