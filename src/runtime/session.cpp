@@ -1927,6 +1927,10 @@ void SessionImpl::TakeContradictions(const DeviceId& id, Device& d) {
     const RoomBase* p = room_.Base(primary);
     const RoomBase* a = room_.Base(alt);
     if (!p || !a || p->relearn || a->relearn) continue;
+    if (p->provisional || a->provisional) {
+      room_.DropProvisional(p->provisional ? primary : alt);
+      continue;
+    }
     auto& seen = contradictions_[std::minmax(primary, alt)];
     seen.emplace_back(now_, id);
     while (!seen.empty() && now_ - seen.front().first > kWindow) seen.pop_front();
@@ -1980,7 +1984,9 @@ RoomSolveInput SessionImpl::SolveInput() {
   in.keyframes = keyframes_.All();
   in.fresh = std::min(addedKeyframes_, int(in.keyframes.size()));
   for (const auto& b : room_.Bases()) {
+    if (b.provisional) continue;
     in.known[b.serial] = b.worldFromBase;
+    if (room_.ClaimedElsewhere(b.serial)) in.shared.insert(b.serial);
     if (b.relearn) in.relearning.insert(b.serial);
   }
   // A knocked origin is relearned against another placed base, held fixed meanwhile.
@@ -1994,7 +2000,7 @@ RoomSolveInput SessionImpl::SolveInput() {
     int best = -1;
     for (const auto& b : room_.Bases()) {
       const auto seen = bases_.find(b.serial);
-      if (seen == bases_.end() || !seen->second.seen || b.observations <= best) continue;
+      if (seen == bases_.end() || !seen->second.seen || b.guest || b.observations <= best) continue;
       best = b.observations;
       gauge = b.serial;
     }
@@ -2058,7 +2064,8 @@ void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
     for (const auto& b : room_.Bases()) locked |= RoomMap::Locked(b);
     for (const auto& [serial, b] : out.bases) {
       if (locked) break;
-      if (serial == origin || b.keyframes <= 0 || !room_.Base(serial)) continue;
+      const RoomBase* placed = room_.Base(serial);
+      if (serial == origin || b.keyframes <= 0 || !placed || placed->guest) continue;
       ++others;
       farOff += room_.FarOff(serial, b.worldFromBase, b.positionVariance, b.rotationVariance);
     }

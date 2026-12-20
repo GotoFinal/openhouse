@@ -15,6 +15,7 @@
 #include <Eigen/Geometry>
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <limits>
 #include <optional>
@@ -43,6 +44,8 @@ struct RoomBase {
   bool placedThisSession = false; // by the light: the room has it there, whatever its accelerometer says
   uint32_t epoch = 0;             // bumps each time the base is re-placed (moved, knocked): devices resync
   int levelSamples = 0;           // origin: moving devices' tilt estimates averaged into the room's level (RefineOriginTilt)
+  bool guest = false;             // another room's station that lights this room too: placed here, claimed there
+  bool provisional = false;       // a guest by views that don't place it for good: for the devices to track by, until others do
 };
 
 struct Room {
@@ -92,8 +95,15 @@ class RoomMap {
   void SetConflictedBases(std::set<uint32_t> bases);
   bool Conflicted(uint32_t serial) const { return conflictedBases_.contains(serial); }
   const RoomBase* Base(uint32_t serial) const;
-  // Another room than the active one claims it: it stays that room's.
+  // The device has had this base's light in the last kLitNowFor: its pose against the base isn't one carried on.
+  bool LitNow(const std::string& device, uint32_t serial) const;
+  static constexpr double kLitNowFor = 0.5;
+  // Another room than the active one, and not of the SamePlace, claims it: it stays that room's.
   bool ClaimedElsewhere(uint32_t serial) const;
+  // The active room's place for serial is a provisional one: dropped.
+  bool DropProvisional(uint32_t serial);
+  // The active room claims one of the two and another room the other.
+  bool OfTwoRooms(uint32_t one, uint32_t other) const;
   // Placed but not trusted (relearning, or 1 cm+ uncertain) for kStuckFor running (host time, SetClock):
   // only a room solve places it again. Mixing light, keyframes are taken for it then (DeviceTracker).
   bool Stuck(uint32_t serial);
@@ -165,7 +175,8 @@ class RoomMap {
   // A base was knocked (its accelerometer turned, or the solves say so): its pose is
   // relearned from fresh keyframes. The origin is relearned against another placed
   // base (OriginGauge), so the room, and what devices report in it, stay put.
-  void Bump(uint32_t serial, const std::string& why);
+  // keyframesHold: it moved before this session's first keyframe.
+  void Bump(uint32_t serial, const std::string& why, bool keyframesHold = false);
   // A placed base that is still being learned and that the light disagrees with: kept placed
   // with its keyframes, freed for the solver to refine (unlocked), not relearned from scratch.
   void Refine(uint32_t serial, const std::string& why);
@@ -218,8 +229,15 @@ class RoomMap {
   // How far a pose leaves the station's accelerometer off the world's up, in radians; none without a reading.
   std::optional<double> TiltOffAccelerometer(uint32_t serial, const Eigen::Isometry3d& worldFromBase) const;
   bool Settling(const Room& room, const RoomBase& base) const;
-  // Its origin turned: the room is kept, unused.
+  // Its origin turned: the room is kept, unused. Unless it turned since the room map was saved and the room
+  // has a base to relearn it against (Gauge).
   bool Stale(const Room& room) const;
+  // Its accelerometer turned while nothing ran, and this room's pose for it is still the one from before:
+  // the base stays the room's, to be relearned when the room is in use.
+  bool TurnedSinceSaved(const RoomBase& base) const;
+  void RelearnTurned();
+  // The best placed base of the room that an origin can be relearned against; 0 if none.
+  uint32_t Gauge(const Room& room) const;
   void CreateRoom(const std::string& why);
   // Another room or a new one: the level and glides under way were the previous room's.
   void ResetLevel();
@@ -243,21 +261,80 @@ class RoomMap {
   };
   std::map<std::string, DeviceLight> deviceLight_;
   // Has it where it is now: placed this session, Settling, or the room isn't Stale and the base isn't turned in it.
-  // A frozen map claims every base it has.
+  // A frozen map places every base it has.
+  bool Places(const Room& room, uint32_t serial) const;
+  // Places it, and not as a guest.
+  bool Owns(const Room& room, uint32_t serial) const;
+  // Owns it, or has it as a guest no other room owns any more. Devices track with a guest and the solver refines
+  // it; the room is chosen, kept apart and joined by the stations it claims.
   bool Claims(const Room& room, uint32_t serial) const;
+  // Claims every station the active room claims: the same place, stored another time (imported from SteamVR, or
+  // learned before). Switched to only by devices in use that have lost the active room's light, and its claims
+  // keep nothing out of the active room.
+  bool SamePlace(const Room& other) const;
+  // The same of any room in place of the active one.
+  bool SamePlace(const Room& room, const Room& other) const;
   int VisibleIn(const Room& room, double now) const;
   // A device in use has light from some base: the room goes by such devices' votes, not by VisibleIn.
   bool Voting(double now) const;
-  // Devices in use with light from more bases only room claims than bases only against (if given) claims. A
-  // station both rooms have counts for neither; one only the other room has yet (seeing into both) is outnumbered.
+  // Devices in use with light from more bases only room places than bases only against (if given) places. A
+  // station both rooms place counts for neither; one only the other room has yet (seeing into both) is outnumbered.
   int Votes(const Room& room, const Room* against, double now) const;
   // Voted for, or (no device voting) visible.
   bool Present(const Room& room, double now) const;
   // Switches to a room claiming serial: with devices voting, one more of them vote for than for the active
-  // room; else the most visible one, once the active room isn't visible.
-  bool SwitchRoomFor(uint32_t serial, double now);
-  // SwitchRoomFor, else a new room when serial is a station no room claims and the active room shows nothing.
+  // room; else the most visible one, once the active room isn't visible. To a SamePlace room only when away.
+  bool SwitchRoomFor(uint32_t serial, double now, bool away = false);
+  // SwitchRoomFor; else, once the active room shows nothing, devices in use switch to a SamePlace room claiming
+  // serial, or a new room is started for a station no room claims: at once when it can't be one of the active
+  // room's place, otherwise when the devices are Away from that room.
   void ChooseRoomFor(uint32_t serial, double now);
+  // serial has lit a device in use since its awaySince_ (HostNow()), and room's stations none of them, for kAwayFor.
+  bool Away(const Room& room, uint32_t serial, double now);
+  // A view of station `here` of the active room and `there` of another (worldFromBase: there, seen from the active
+  // room) gives the turn and shift between the two, each keeping the level its own devices gave it. Once kJoinViews
+  // views running of the two stations, of more than one device, put the room within kJoinWithin (or kJoinViewsOfOne
+  // of one device, within half of that): a room claiming one station is moved into the other, the newer of the two
+  // into the older (the older into the newer when more estimates gave the newer one its level). Of rooms of several
+  // stations each takes the other's station of the view as a guest, if it MayBeGuest: turned a little by a view
+  // through a doorway, a room has its far stations moved a lot. They are one place, and joined as the views have
+  // them (SeenAsOnePlace), when the stations seen so are not one of each only.
+  bool JoinRoomOf(const std::string& device, uint32_t here, uint32_t there, const Eigen::Isometry3d& worldFromBase, double positionVariance,
+                  double rotationVariance);
+  static constexpr size_t kJoinViews = 3;
+  // A filter can be sure of a station it has creeping 5 cm a second: three such views running were 1.2 m off. With
+  // no second device to say the same, a headset used alone needs its views to have stopped moving. A guest by
+  // one device's views is provisional, however many, and so is one placed while either room's level is still
+  // being learned: devices that station alone lights track by it, the room solver places the station itself, it
+  // isn't stored, and light that contradicts it drops it.
+  static constexpr size_t kJoinViewsOfOne = 20;
+  static constexpr double kProvisionalAgainAfter = 60;
+  std::map<uint32_t, double> provisionalDroppedAt_;
+  static constexpr double kJoinWithin = 0.1;
+  struct JoinView {
+    Eigen::Isometry3d level;   // older room from newer, turned about the vertical and shifted
+    Eigen::Isometry3d asSeen;  // tilted too, as the view has it
+    std::string device;
+  };
+  using JoinViews = std::map<std::pair<uint32_t, uint32_t>, std::deque<JoinView>>;  // (older room's, newer room's station)
+  std::map<std::pair<std::string, std::string>, JoinViews> joinViews_;              // (older, newer room)
+  // The one of the last `count` views that has each of moved's stations within `within` of where the others do.
+  const JoinView* Agreed(const std::deque<JoinView>& views, size_t count, double within, Eigen::Isometry3d JoinView::*kind, const Room& moved) const;
+  // Two stations of each room, of those only one of the two owns, each seen with both of the other's, and the four
+  // views within kJoinWithin: older from newer then. A doorway shows one station of the next room with this
+  // room's, or one of this room's with the next room's; rooms that light one space show every pair.
+  std::optional<Eigen::Isometry3d> SeenAsOnePlace(const Room& older, const Room& newer, const JoinViews& views) const;
+  // Another room claims serial, and claims a station more that room doesn't place: with every station it claims
+  // placed in room too, that room would never be chosen again.
+  bool MayBeGuest(const Room& room, uint32_t serial) const;
+  void AddGuest(Room& room, uint32_t serial, const Eigen::Isometry3d& worldFromBase, double positionVariance, double rotationVariance,
+                int keyframes, const std::string& from);
+  // A place the room solver finds through a doorway for a station far inside the next room tilts it; for one that
+  // lights this room it doesn't.
+  bool LevelWithItsAccelerometer(uint32_t serial, const Eigen::Isometry3d& worldFromBase) const;
+  static constexpr int kGuestKeyframes = 20;
+  static constexpr int kGuestSeconds = 4;
+  std::map<uint32_t, double> awaySince_;
   std::set<uint32_t> conflictedBases_;
   std::map<std::string, double> lastObservation_;
   std::map<uint32_t, Bluetooth> bluetooth_;
@@ -291,6 +368,8 @@ class RoomMap {
   // the base or reads it close to that level. Saving a moved base's new reading with its old pose would
   // hide the move from every later session.
   std::map<uint32_t, std::array<float, 3>> keptGravity_;
+  std::map<uint32_t, Eigen::Vector3d> savedUp_;  // each base's gravity in the loaded room map
+  std::map<uint32_t, double> turnedSinceSaved_;  // degrees its first live gravity was off that
   bool originRelearn_ = false;
   uint64_t bumps_ = 0;
   uint64_t originEpoch_ = 0;

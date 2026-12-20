@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ranges>
 #include <set>
 #include <cmath>
 #include <cstdlib>
@@ -194,7 +195,13 @@ void DeviceTracker::StartHoldDark(const char* kind) {
   darkKind_ = kind;
 }
 
+bool DeviceTracker::UsedTogether(uint32_t one, uint32_t other, double within) const {
+  const auto at = usedTogether_.find(std::minmax(one, other));
+  return at != usedTogether_.end() && Now() - at->second < within;
+}
+
 void DeviceTracker::ResetFilter() {
+  usedTogether_.clear();
   opticalSupport_.clear();
   supportPrimary_ = {};
   outvoted_.clear();
@@ -624,6 +631,12 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
     auto& recent = recentUsed_[frame.baseSerial];
     recent.push_back({frame.syncTime, int(lit.size())});
     while (!recent.empty() && recent.front().first < frame.syncTime - 2) recent.pop_front();
+    if (lit.size() >= 4) {
+      const auto wellLitJustNow = [&](const auto& used) { return used.second >= 4 && frame.syncTime - used.first < kTogether; };
+      for (const auto& [other, used] : recentUsed_) {
+        if (other != frame.baseSerial && std::ranges::any_of(used, wellLitJustNow)) usedTogether_[std::minmax(other, frame.baseSerial)] = frame.syncTime;
+      }
+    }
   }
   if (!wasTracking && filter_->Bootstrapped()) OnAcquired();
   CollectKeyframe(frame);
@@ -734,6 +747,39 @@ void DeviceTracker::CollectKeyframe(const OpticalFrame& frame) {
   frameBuffer_.clear();
 }
 
+bool DeviceTracker::HandOver(uint32_t to, const std::optional<Eigen::Isometry3d>& toFromPrimary, double positionVariance,
+                             double rotationVariance) {
+  const auto f = filter_->Filter();
+  if (f.updateCount > 200 && f.CalibrationHealthy()) carry_ = f;
+  const RoomBase* placed = room_->Base(to);
+  std::optional<LighthouseDirect::Seed> seed;
+  if (toFromPrimary && placed && carry_) {
+    LighthouseDirect::Seed s;
+    s.base = to;
+    s.time = filter_->Time();
+    s.baseFromImu = *toFromPrimary * BaseFromImu(f.x);
+    s.velocity = toFromPrimary->linear() * Eigen::Vector3d(f.x[3], f.x[4], f.x[5]);
+    s.angularVelocity = Eigen::Vector3d(f.x[13], f.x[14], f.x[15]);
+    s.positionVariance = f.P(0, 0) + positionVariance;
+    s.rotationVariance = f.P(9, 9) + rotationVariance;
+    s.velocityVariance = f.P(3, 3);
+    s.tilt = RoomTilt(*placed);
+    s.tiltVariance = std::max(placed->rotationVariance, 1e-6);
+    seed = s;
+  }
+  ResetFilter();
+  switchedAt_ = Now();
+  handedOverAt_ = Now();
+  if (!seed) return false;
+  seed->carry = &*carry_;
+  seed->calibrated = carry_->updateCount > 200;
+  if (!filter_->SeedPose(*seed)) return false;
+  acquiredAt_ = Now();
+  calibratedLogged_ = seed->calibrated;
+  updatesAtAcquire_ = filter_->Filter().updateCount;
+  return true;
+}
+
 std::vector<std::shared_ptr<const Keyframe>> DeviceTracker::TakeKeyframes() {
   std::vector<std::shared_ptr<const Keyframe>> out;
   out.swap(keyframes_);
@@ -804,7 +850,9 @@ void DeviceTracker::SyncRoom() {
   // The origin is set as soon as a device tracks a base (tilt from the base's own
   // accelerometer or a recorded tilt), then re-levelled when the filter's tilt
   // estimate becomes clearly better, instead of waiting for "CALIBRATED".
-  if (room_->Active() && room_->Empty()) {
+  // A primary base whose light stopped is where the device came from: walked out of a room with its light gone
+  // for under 2 s, the filter keeps it, and the room made for the stations seen now got it as its origin.
+  if (room_->Active() && room_->Empty() && room_->LitNow(id_, primary)) {
     // The base's accelerometer (OOTX) is within ~0.5 deg of the calibrated tilt;
     // the filter's early tilt is not (initial variance ~1 rad^2).
     const auto base = bases_.find(primary);
@@ -945,9 +993,21 @@ void DeviceTracker::SyncRoom() {
     }
   }
   if (!calibrated || imuDisabled_) return;
-  for (const auto& e : filter_->AltEstimates()) {
-    if (e.translationVariance < kRelationshipTranslationVariance && e.rotationVariance < kRelationshipRotationVariance)
-      room_->Observe(id_, primary, e.serial, e.altFromPrimary, e.translationVariance, e.rotationVariance, filter_->Time());
+  const auto estimates = filter_->AltEstimates();
+  auto sure = estimates | std::views::filter([](const LighthouseDirect::AltEstimate& e) {
+    return e.translationVariance < kRelationshipTranslationVariance && e.rotationVariance < kRelationshipRotationVariance;
+  });
+  for (const auto& e : sure) {
+    if (UsedTogether(primary, e.serial, 0.5)) room_->Observe(id_, primary, e.serial, e.altFromPrimary, e.translationVariance, e.rotationVariance, filter_->Time());
+  }
+  // Rooms that are one place are known by every pair of their stations seen together, and the primary is one
+  // station only: with five trackers in a room of four, one of the four pairs came from two alternates alone.
+  for (auto one = sure.begin(); one != sure.end(); ++one) {
+    for (auto two = std::next(one); two != sure.end(); ++two) {
+      if (!room_->OfTwoRooms(one->serial, two->serial) || !UsedTogether(one->serial, two->serial, 0.5)) continue;
+      room_->Observe(id_, one->serial, two->serial, two->altFromPrimary * one->altFromPrimary.inverse(),
+                     one->translationVariance + two->translationVariance, one->rotationVariance + two->rotationVariance, filter_->Time());
+    }
   }
 }
 
@@ -1016,22 +1076,51 @@ void DeviceTracker::CheckHealth() {
   // Not stock: the room has no place for the primary base (walked into another room, the room switched under the
   // device) while a base the room places is in view. Light of the new room's bases still fits the filter as
   // alternate-base updates, so the device never lost its light and stayed "acquiring" for good (live: a controller
-  // and a tracker, minutes after walking back).
+  // and a tracker, minutes after walking back). The same with no base placed yet (a room just made for the
+  // stations in view) once the primary's own light has stopped: nothing else would give that room its origin.
   if (!stock) {
     const uint32_t primary = filter_->BaseSerial(0);
     if (primary && room_->Active() && !room_->Base(primary)) {
-      if (!unplacedPrimarySince_) unplacedPrimarySince_ = Now();
-      const bool locatedLit = std::ranges::any_of(recentLit_, [&](const auto& entry) {
-        return entry.first != primary && room_->Base(entry.first) &&
-               std::ranges::count_if(entry.second, [&](double t) { return Now() - t < 0.5; }) >= kUnplacedPrimaryLitFrames;
+      // Where the filter knows a base the room places, the pose goes on from there: a reset lands on the last
+      // room's station again while that one is the best lit. Known as well as for a view of the two: a base the
+      // filter has just found can be a metre off.
+      const auto& f = filter_->Filter();
+      const auto estimates = filter_->AltEstimates();
+      auto known = estimates | std::views::filter([&](const LighthouseDirect::AltEstimate& e) {
+        return room_->Base(e.serial) && room_->LitNow(id_, e.serial) && e.translationVariance < kRelationshipTranslationVariance &&
+               e.rotationVariance < kRelationshipRotationVariance;
       });
-      if (locatedLit && Now() - *unplacedPrimarySince_ > kUnplacedPrimaryFor && Now() - unplacedResetAt_ > kUnplacedRetryAfter) {
+      if (!known.empty() && f.updateCount > 200 && f.CalibrationHealthy()) {
+        const auto& to = *std::ranges::min_element(known, {}, &LighthouseDirect::AltEstimate::translationVariance);
         char text[128];
-        std::snprintf(text, sizeof text, "primary base %08X has no place in the room: reacquiring on a base it has", primary);
+        std::snprintf(text, sizeof text, "primary base %08X has no place in the room: handed over to base %08X, which it has", primary, to.serial);
+        unplacedPrimarySince_.reset();
+        // The station left stays in the filter where the two were lit together (while both have had their slots:
+        // kSlotDark): it may be the one best lit, and the room places it from views of the two.
+        const bool measured = UsedTogether(primary, to.serial, kSlotDark);
+        if (HandOver(to.serial, to.altFromPrimary, to.translationVariance, to.rotationVariance)) {
+          if (measured) filter_->AddKnownAltBase(primary, to.altFromPrimary.inverse(), to.translationVariance, to.rotationVariance);
+          Log(text);
+        }
+        return;
+      }
+      if (!unplacedPrimarySince_) unplacedPrimarySince_ = Now();
+      const auto lit = [&](const auto& entry) {
+        return entry.first != primary && std::ranges::count_if(entry.second, [&](double t) { return Now() - t < 0.5; }) >= kUnplacedPrimaryLitFrames;
+      };
+      const bool locatedLit = std::ranges::any_of(recentLit_, [&](const auto& entry) { return room_->Base(entry.first) && lit(entry); });
+      const bool onlyOthersLit = !room_->LitNow(id_, primary) && std::ranges::any_of(recentLit_, lit);
+      if ((locatedLit || onlyOthersLit) && Now() - *unplacedPrimarySince_ > kUnplacedPrimaryFor &&
+          Now() - unplacedResetAt_ > unplacedRetryAfter_) {
+        char text[128];
+        std::snprintf(text, sizeof text, "primary base %08X has no place in the room: reacquiring on a base %s", primary,
+                      locatedLit ? "it has" : "in view");
         Log(text);
         const auto& f = filter_->Filter();
         if (f.updateCount > 200 && f.CalibrationHealthy()) carry_ = f;
         unplacedPrimarySince_.reset();
+        if (Now() - unplacedResetAt_ > 2 * kUnplacedRetryMax) unplacedRetryAfter_ = kUnplacedRetryAfter;
+        unplacedRetryAfter_ = std::min(2 * unplacedRetryAfter_, kUnplacedRetryMax);
         unplacedResetAt_ = Now();
         ResetFilter();
         // The primary is often the best lit base still (a station by the doorway): bootstrapped on again at once,
@@ -1069,43 +1158,18 @@ void DeviceTracker::CheckHealth() {
       std::snprintf(text, sizeof text, "primary base %08X dark for %.0f ms, switching to base %08X", primary,
                     std::min(9999.0, (Now() - primaryLast) * 1000), visible);
       Log(text);
-      const auto f = filter_->Filter();
-      if (f.updateCount > 200 && f.CalibrationHealthy()) carry_ = f;
       // Hand the pose over to the new base through the room map instead of losing
       // tracking until it bootstraps again (a headset turns its sensors away from the
       // primary base all the time; each reset blanked the view for a moment).
       const RoomBase* from = room_->Base(primary);
       const RoomBase* to = room_->Base(visible);
-      std::optional<LighthouseDirect::Seed> seed;
-      if (from && to && carry_) {
-        const Eigen::Isometry3d toFromPrimary = to->worldFromBase.inverse() * from->worldFromBase;
-        LighthouseDirect::Seed s;
-        s.base = visible;
-        s.time = filter_->Time();
-        s.baseFromImu = toFromPrimary * BaseFromImu(f.x);
-        s.velocity = toFromPrimary.linear() * Eigen::Vector3d(f.x[3], f.x[4], f.x[5]);
-        s.angularVelocity = Eigen::Vector3d(f.x[13], f.x[14], f.x[15]);
-        // The room map's error between the two bases enters as pose uncertainty.
-        s.positionVariance = f.P(0, 0) + from->positionVariance + to->positionVariance;
-        s.rotationVariance = f.P(9, 9) + from->rotationVariance + to->rotationVariance;
-        s.velocityVariance = f.P(3, 3);
-        s.tilt = RoomTilt(*to);
-        s.tiltVariance = std::max(to->rotationVariance, 1e-6);
-        seed = s;
-      }
-      ResetFilter();
-      switchedAt_ = Now();
-      handedOverAt_ = Now();
-      if (seed) {
-        seed->carry = &*carry_;
-        seed->calibrated = carry_->updateCount > 200;
-        if (filter_->SeedPose(*seed)) {
-          acquiredAt_ = Now();
-          calibratedLogged_ = seed->calibrated;
-          updatesAtAcquire_ = filter_->Filter().updateCount;
-          std::snprintf(text, sizeof text, "handed over to base %08X through the room map", visible);
-          Log(text);
-        }
+      std::optional<Eigen::Isometry3d> toFromPrimary;
+      if (from) toFromPrimary = to->worldFromBase.inverse() * from->worldFromBase;
+      // The room map's error between the two bases enters as pose uncertainty.
+      if (HandOver(visible, toFromPrimary, from ? from->positionVariance + to->positionVariance : 0,
+                   from ? from->rotationVariance + to->rotationVariance : 0)) {
+        std::snprintf(text, sizeof text, "handed over to base %08X through the room map", visible);
+        Log(text);
       }
       return;
     }

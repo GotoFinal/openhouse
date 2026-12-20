@@ -74,6 +74,7 @@ struct SolvedBase {
 struct RoomSolveInput {
   std::vector<std::shared_ptr<const Keyframe>> keyframes;
   std::map<uint32_t, Eigen::Isometry3d> known;        // current room map
+  std::set<uint32_t> shared;                          // of known: another room claims it too; seen with it alone, a base isn't linked
   std::set<uint32_t> relearning;                      // of known: knocked, placed anew from fresh keyframes (see TiedBases)
   std::map<uint32_t, std::array<double, 14>> calibration;
   std::map<uint32_t, int> baseModels;  // BaseConfig::model; absent = 1 (LH1)

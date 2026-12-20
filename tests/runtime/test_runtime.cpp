@@ -12,6 +12,7 @@
 #include <map>
 #include "platform/platform.hpp"
 #include <random>
+#include <ranges>
 #include <tuple>
 #include <sstream>
 #include <thread>
@@ -199,6 +200,8 @@ struct DeviceTrackerTestAccess {
   }
   static void Lit(DeviceTracker& d, uint32_t base, double time) { d.recentLit_[base].push_back(time); }
   static uint32_t Avoided(const DeviceTracker& d) { return d.avoidBase_ ? d.avoidBase_->first : 0; }
+  static void Sync(DeviceTracker& d) { d.SyncRoom(); }
+  static void UsedTogether(DeviceTracker& d, uint32_t one, uint32_t other, double at) { d.usedTogether_[std::minmax(one, other)] = at; }
   static void Imu(DeviceTracker& d, const ImuSample& s) {
     const double dt = s.time - d.latestImu_.value_or(s.time);
     d.latestImu_ = s.time;
@@ -542,6 +545,7 @@ TEST(RoomMap, LevelAndSolverCorrectionsAreNeverSteps) {
   RoomMap room;
   room.OnBaseSeen(Config(1), {});
   ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-3));
+  for (uint32_t base : {1u, 2u}) room.OnBaseLight(base, "dev");
   room.Observe("dev", 1, 2, Pose(3, 0.5, -2, 40).inverse() * room.Base(1)->worldFromBase, 1e-5, 1e-6, 0.0);
   ASSERT_NE(room.Base(2), nullptr);
   auto angle = [&] { return Eigen::AngleAxisd(room.Base(1)->worldFromBase.rotation()).angle(); };
@@ -735,6 +739,7 @@ TEST(RoomMap, LearnsRefinesAndRelearnsBases) {
   EXPECT_FALSE(room.EstablishOrigin(2, {0.0, 0.0}, 1e-6));  // only for an empty room
   const Eigen::Isometry3d worldFrom2 = Pose(3, 0.5, -2, 40);
   const Eigen::Isometry3d altFromPrimary = worldFrom2.inverse() * room.Base(1)->worldFromBase;
+  for (uint32_t base : {1u, 2u}) room.OnBaseLight(base, "dev");
   room.Observe("dev", 1, 2, altFromPrimary, 1e-5, 1e-6, 0.0);
   ASSERT_NE(room.Base(2), nullptr);
   EXPECT_TRUE(room.Base(2)->worldFromBase.isApprox(worldFrom2, 1e-9));
@@ -755,6 +760,7 @@ TEST(RoomMap, LearnsRefinesAndRelearnsBases) {
   EXPECT_NEAR(room.Base(2)->worldFromBase.translation().x(), 3.02, 0.01);
   EXPECT_GE(room.Base(2)->positionVariance, 3 * 0.01 * 0.01);
   // A primary that is not in the map is located from a known alternate base.
+  for (uint32_t base : {2u, 3u}) room.OnBaseLight(base, "dev2");
   room.Observe("dev2", 3, 2, Pose(0, 0, 1, 0), 1e-5, 1e-6, 300.0);
   ASSERT_NE(room.Base(3), nullptr);
   EXPECT_TRUE(room.Base(3)->worldFromBase.isApprox(room.Base(2)->worldFromBase * Pose(0, 0, 1, 0), 1e-9));
@@ -958,6 +964,7 @@ TEST(RoomMap, TurnedOriginStartsANewRoom) {
     RoomMap room;
     room.OnBaseSeen(Config(1), saved);
     ASSERT_TRUE(room.EstablishOrigin(1, TiltFromUp(upright), 1e-6));
+    for (uint32_t base : {1u, 2u}) room.OnBaseLight(base, "dev");
     room.Observe("dev", 1, 2, Pose(3, 0.5, -2, 40).inverse() * room.Base(1)->worldFromBase, 1e-5, 1e-6, 0.0);
     ASSERT_TRUE(room.Save(path));
   }
@@ -1001,6 +1008,7 @@ TEST(RoomMap, PowerCycledOriginKeepsTheOthersLoosely) {
     RoomMap r;
     r.OnBaseSeen(Config(1), live);
     ASSERT_TRUE(r.EstablishOrigin(1, TiltFromUp(mounted), 1.5e-4));
+    for (uint32_t base : {1u, 2u}) r.OnBaseLight(base, "dev");
     r.Observe("dev", 1, 2, Pose(3, 0.5, -2, 40).inverse() * r.Base(1)->worldFromBase, 1e-5, 1e-6, 0.0);
     level = r.Base(1)->worldFromBase;
     ASSERT_NE(r.Base(2), nullptr);
@@ -2081,6 +2089,51 @@ TEST_F(SupportedPoseRecovery, RoutineRoomSyncNudgeKeepsRecentOpticalSupport) {
   EXPECT_EQ(DeviceTrackerTestAccess::Fitting(*tracker, 3), 2);
 }
 
+// Live: at a room switch a controller on the last room's station, a station of the new room lit and known to its
+// filter, was reset instead, and after every reset was back on the last room's station: lost for 25 s.
+TEST(DeviceRecovery, APrimaryBaseTheRoomDoesNotPlaceHandsOverToOneTheFilterKnows) {
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+  // The base left stays in the filter where the two were lit together. A controller's alternate base, found 1.4 s
+  // after its primary went dark, had what the pose had drifted by in its relation (55 cm, 14 deg): kept by it,
+  // the base left had its light refused when it came back, and the controller was lost for 10 s.
+  for (const bool litTogether : {true, false}) {
+    RoomMap room;
+    room.OnBaseSeen(Config(2), {});
+    ASSERT_TRUE(room.EstablishOrigin(2, {0.0, 0.0}, 1e-6));
+    DeviceTracker tracker("LHR-WALKED", model, &room);
+    for (uint32_t serial : {1u, 2u}) tracker.OnBaseConfig(Config(serial), {});
+    LighthouseDirect::Seed seed;
+    seed.base = 1; seed.calibrated = true; seed.time = 10.0;
+    seed.baseFromImu.translation() = Eigen::Vector3d(0, 0, -2);
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(seed));
+    const Eigen::Isometry3d base2FromBase1 = Pose(3, 0, 0, 90);
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).AddKnownAltBase(2, base2FromBase1, 1e-5, 1e-6));
+    DeviceTrackerTestAccess::Filter(tracker).updateCount = 300;
+    DeviceTrackerTestAccess::UsedTogether(tracker, 1, 2, litTogether ? 9.0 : 7.5);
+    DeviceTrackerTestAccess::Check(tracker, 10.1);
+    EXPECT_EQ(DeviceTrackerTestAccess::Core(tracker).BaseSerial(0), 1u) << "base 2 is not lit";
+    room.OnBaseLight(2, "LHR-WALKED", true);
+    DeviceTrackerTestAccess::Check(tracker, 10.2);
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
+    EXPECT_EQ(DeviceTrackerTestAccess::Core(tracker).BaseSerial(0), 2u);
+    const auto& x = DeviceTrackerTestAccess::Filter(tracker).x;
+    EXPECT_LT((Eigen::Vector3d(x[0], x[1], x[2]) - base2FromBase1 * seed.baseFromImu.translation()).norm(), 0.01);
+    const auto known = DeviceTrackerTestAccess::Core(tracker).AltEstimates();
+    ASSERT_EQ(known.size(), litTogether ? 1u : 0u);
+    if (litTogether) {
+      EXPECT_EQ(known[0].serial, 1u);
+      EXPECT_TRUE(known[0].altFromPrimary.isApprox(base2FromBase1.inverse(), 1e-6));
+    }
+    bool handedOver = false;
+    for (const auto& line : tracker.TakeLogs()) handedOver |= line.find("handed over to base 00000002") != std::string::npos;
+    EXPECT_TRUE(handedOver);
+  }
+}
+
 // Walking into another room switched the room under a controller tracking on the first room's base, with the new
 // room's base lit (as its alternate base): it stayed "acquiring" for good.
 TEST(DeviceRecovery, APrimaryBaseTheRoomDoesNotPlaceIsLeftForOneItDoes) {
@@ -2113,6 +2166,55 @@ TEST(DeviceRecovery, APrimaryBaseTheRoomDoesNotPlaceIsLeftForOneItDoes) {
   EXPECT_FALSE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
   EXPECT_TRUE(left());
   EXPECT_EQ(DeviceTrackerTestAccess::Avoided(tracker), 1u);
+  // Back on base 1, base 2 too weakly lit to start on after all: left again every 3 s, three devices by a doorway
+  // never held an alternate base long enough to learn it, and weren't tracked for 70 s.
+  const auto backOnBase1For = [&](double from, double until) {
+    seed.time = from;
+    EXPECT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(seed));
+    DeviceTrackerTestAccess::Check(tracker, from + 0.05);
+    for (int i = 0; i < 6; ++i) DeviceTrackerTestAccess::Lit(tracker, 2, until - 0.25 + 0.04 * i);
+    DeviceTrackerTestAccess::Check(tracker, until);
+    return DeviceTrackerTestAccess::Core(tracker).Bootstrapped();
+  };
+  EXPECT_TRUE(backOnBase1For(13.2, 14.5)) << "3.25 s after it was left";
+  EXPECT_FALSE(backOnBase1For(16.0, 17.3)) << "6 s after";
+  EXPECT_TRUE(backOnBase1For(27.8, 29.1)) << "11.8 s after that";
+  EXPECT_FALSE(backOnBase1For(28.2, 29.4));
+}
+
+// Out of a room with under 2 s of dark, the filter keeps that room's base as its primary. A room made for the
+// stations in view then took that base as its origin, and the stations in view started the next room.
+TEST(DeviceRecovery, ANewRoomsOriginIsABaseLightingTheDevice) {
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+  RoomMap room;
+  room.OnBaseSeen(Config(2), {});
+  ASSERT_TRUE(room.Empty());
+  DeviceTracker tracker("LHR-WALKED", model, &room);
+  BaseDynamicState upright;
+  upright.accelDir = {0, 1, 0};
+  for (uint32_t serial : {1u, 2u}) tracker.OnBaseConfig(Config(serial), upright);
+  LighthouseDirect::Seed seed;
+  seed.base = 1; seed.calibrated = true; seed.time = 10.0;
+  seed.baseFromImu.translation() = Eigen::Vector3d(0, 0, -2);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(seed));
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).AddKnownAltBase(2, Pose(3, 0, 0, 90), 1e-4, 1e-4));
+  DeviceTrackerTestAccess::Sync(tracker);
+  EXPECT_TRUE(room.Empty());
+  for (int i = 0; i < 6; ++i) DeviceTrackerTestAccess::Lit(tracker, 2, 11.0 + 0.04 * i);
+  DeviceTrackerTestAccess::Check(tracker, 10.1);
+  DeviceTrackerTestAccess::Check(tracker, 11.25);
+  EXPECT_FALSE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
+  EXPECT_EQ(DeviceTrackerTestAccess::Avoided(tracker), 1u);
+
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(seed));
+  room.OnBaseLight(1, "LHR-WALKED", true);
+  DeviceTrackerTestAccess::Sync(tracker);
+  ASSERT_NE(room.Base(1), nullptr);
+  EXPECT_TRUE(room.Base(1)->origin);
 }
 
 TEST(DeviceRecovery, InUseWhileMovedLately) {
@@ -2272,26 +2374,66 @@ BaseDynamicState Gravity(const Eigen::Vector3d& g, bool cached = false) {
   d.cached = cached;
   return d;
 }
+// The level of the room in use, of origin, from enough estimates to be settled. `time` is RoomMap::Advance's.
+void SettleLevel(RoomMap& room, uint32_t origin, double& time) {
+  for (const double until = time + 2.0 * RoomMap::kSettledSamples + 4; time < until; time += 0.1) {
+    room.Advance(time);
+    room.RefineOriginTilt(origin, {0.0, 0.0}, 1e-6, time);
+  }
+  EXPECT_GE(room.Base(origin)->levelSamples, RoomMap::kSettledSamples);
+}
+// Two rooms learned one after the other, each its origin and a station more: bases 1 and 2, then 3 and 4. The
+// second is in use, by "headset". Returns the first room's id. Call with the test clock set.
+std::string LearnTwoRoomsOfTwo(RoomMap& room, bool firstLevelled = true, bool secondLevelled = true) {
+  const auto level = Gravity(Eigen::Vector3d::UnitY());
+  double time = 0;
+  room.OnBaseSeen(Config(1), level);
+  EXPECT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  if (firstLevelled) SettleLevel(room, 1, time);
+  const std::string first = room.Active()->id;
+  room.OnBaseSeen(Config(2), level);
+  room.ApplySolved(2, Pose(2, 0, 1, 90), 1e-6, 1e-7, 150, 1e-4);
+  room.OnBaseSeen(Config(3), level);
+  for (const double until = testNow + 6; testNow < until; testNow += 0.1) room.OnBaseLight(3, "headset", true);
+  EXPECT_NE(room.Active()->id, first);
+  EXPECT_TRUE(room.EstablishOrigin(3, {0.0, 0.0}, 1e-6));
+  if (secondLevelled) SettleLevel(room, 3, time);
+  room.OnBaseSeen(Config(4), level);
+  room.ApplySolved(4, Pose(-2, 0, 1, 90), 1e-6, 1e-7, 150, 1e-4);
+  return first;
+}
 // Origin 1 upright and base 2 placed; the origin was remounted before the session that loads it.
 std::string WriteRoomWithTurnedOrigin() {
   const auto path = (std::filesystem::temp_directory_path() / ("lh-test-turned-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
   RoomMap room;
   room.OnBaseSeen(Config(1), Gravity(kUpright));
   EXPECT_TRUE(room.EstablishOrigin(1, TiltFromUp(kUpright), 1e-6));
+  for (uint32_t base : {1u, 2u}) room.OnBaseLight(base, "dev");
   room.Observe("dev", 1, 2, Pose(3, 0.5, -2, 40).inverse() * room.Base(1)->worldFromBase, 1e-5, 1e-6, 0.0);
   EXPECT_TRUE(room.Save(path));
   testNow += 10;
   return path;
 }
-size_t RoomCount(const RoomMap& room) {
+size_t RoomCount(const RoomMap& room, bool onlyEmpty = false) {
   const auto path = (std::filesystem::temp_directory_path() / ("lh-test-count-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
   EXPECT_TRUE(room.Save(path));
-  const size_t count = nlohmann::json::parse(ReadFile(path))["rooms"].size();
+  const auto rooms = nlohmann::json::parse(ReadFile(path))["rooms"];
   std::filesystem::remove(path);
-  return count;
+  return onlyEmpty ? size_t(std::ranges::count_if(rooms, [](const auto& stored) { return stored["bases"].empty(); })) : rooms.size();
 }
 std::string TempRoomPath(const std::string& name) {
   return (std::filesystem::temp_directory_path() / ("lh-test-" + name + "-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+}
+// The stored rooms that have the station.
+size_t RoomsPlacing(const RoomMap& room, uint32_t serial) {
+  const auto path = TempRoomPath("placing");
+  EXPECT_TRUE(room.Save(path));
+  const auto rooms = nlohmann::json::parse(ReadFile(path))["rooms"];
+  std::filesystem::remove(path);
+  return size_t(std::ranges::count_if(rooms, [&](const auto& stored) {
+    return std::ranges::any_of(stored["bases"], [&](const auto& base) { return base["serial"] == serial; });
+  }));
 }
 // b's rooms added to a's file, every origin's level settled.
 std::string MergeRooms(const std::string& a, const std::string& b) {
@@ -2561,6 +2703,381 @@ TEST(RoomMap, AStationSeenWithThisRoomsForAMinuteJoinsIt) {
   RoomMap::SetClockForTest(nullptr);
 }
 
+// Live: the doorway station lit part of the next room. With no place for it there, a headset it alone lit had none
+// either, for 27 s; with the rooms joined by views of it, the next room's stations were 5-7 cm off and relearned.
+TEST(RoomMap, AStationOfTheNextRoomSeenWithThisRoomsIsAGuestHere) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  const std::string first = LearnTwoRoomsOfTwo(room);
+  const std::string second = room.Active()->id;
+  const Eigen::Isometry3d here = Pose(4, 0.5, -2, 40);
+  room.ApplySolved(2, here, 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 1, 30);
+  EXPECT_EQ(room.Base(2), nullptr) << "from one device";
+  room.ApplySolved(2, here, 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 2, 3);
+  EXPECT_EQ(room.Base(2), nullptr) << "in passing";
+  room.ApplySolved(2, here, 1e-6, 1e-7, 15, 1e-4, -1, 3, 200, 2, 8);
+  EXPECT_EQ(room.Base(2), nullptr) << "from a few keyframes";
+  room.ApplySolved(2, here, 3 * 0.03 * 0.03, 1e-7, 30, 1e-4, -1, 3, 200, 2, 8);
+  EXPECT_EQ(room.Base(2), nullptr) << "3 cm uncertain";
+  room.ApplySolved(2, here * Eigen::AngleAxisd(3 * kRadiansPerDegree, Eigen::Vector3d::UnitX()), 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 2, 8);
+  EXPECT_EQ(room.Base(2), nullptr) << "3 deg off its accelerometer";
+  room.ApplySolved(2, here, 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 2, 8);
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_TRUE(room.Base(2)->guest);
+  EXPECT_TRUE(room.Base(2)->worldFromBase.isApprox(here));
+  EXPECT_EQ(RoomCount(room), 2u);
+  for (const double until = testNow + 6; testNow < until; testNow += 0.1) room.OnBaseLight(2, "headset", true);
+  EXPECT_EQ(room.Active()->id, second) << "its light is of both rooms";
+  for (const double until = testNow + 1; testNow < until; testNow += 0.1) room.OnBaseLight(1, "headset", true);
+  ASSERT_EQ(room.Active()->id, first);
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_FALSE(room.Base(2)->guest);
+  EXPECT_EQ(room.Base(3), nullptr);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AGuestBringsNoOtherStationOfItsRoom) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  LearnTwoRoomsOfTwo(room);
+  room.ApplySolved(2, Pose(4, 0.5, -2, 40), 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 2, 8);
+  ASSERT_NE(room.Base(2), nullptr);
+  room.ApplySolved(1, Pose(6, 0.5, -3, 40), 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 2, 8);
+  EXPECT_EQ(room.Base(1), nullptr) << "the last station only its room has: that room would never be chosen again";
+  room.OnBaseSeen(Config(5), Gravity(Eigen::Vector3d::UnitY()));
+  room.ApplySolved(5, Pose(5, 0.5, -4, 40), 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 0, 0);
+  EXPECT_EQ(room.Base(5), nullptr) << "seen with the guest alone";
+  room.ApplySolved(5, Pose(5, 0.5, -4, 40), 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 1, 1);
+  ASSERT_NE(room.Base(5), nullptr);
+  EXPECT_FALSE(room.Base(5)->guest);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AGuestsLightIsTheRoomsToo) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  LearnTwoRoomsOfTwo(room);
+  const std::string second = room.Active()->id;
+  room.ApplySolved(2, Pose(4, 0.5, -2, 40), 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 2, 8);
+  ASSERT_NE(room.Base(2), nullptr);
+  room.OnBaseSeen(Config(5), Gravity(Eigen::Vector3d::UnitY()));
+  for (const double until = testNow + 6; testNow < until; testNow += 0.1) {
+    room.OnBaseLight(2, "headset", true);
+    room.OnBaseLight(5, "headset", true);
+  }
+  EXPECT_EQ(room.Active()->id, second) << "a station no room has, seen with the guest: no room of its own";
+  EXPECT_EQ(RoomCount(room), 2u);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AGuestSeenWithThisRoomsStationsForAMinuteIsItsOwnToo) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  const std::string first = LearnTwoRoomsOfTwo(room);
+  const std::string second = room.Active()->id;
+  room.ApplySolved(2, Pose(4, 0.5, -2, 40), 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 2, 8);
+  ASSERT_NE(room.Base(2), nullptr);
+  room.ApplySolved(2, Pose(4, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4, -1, 3, 200, 2, 90);
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_FALSE(room.Base(2)->guest);
+  for (const double until = testNow + 6; testNow < until; testNow += 0.1) room.OnBaseLight(2, "headset", true);
+  EXPECT_EQ(room.Active()->id, second);
+  for (const double until = testNow + 1; testNow < until; testNow += 0.1) room.OnBaseLight(1, "headset", true);
+  EXPECT_EQ(room.Active()->id, first);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AGuestIsStoredWithItsRoom) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-guest-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  const Eigen::Isometry3d here = Pose(4, 0.5, -2, 40);
+  std::string second;
+  {
+    RoomMap room;
+    LearnTwoRoomsOfTwo(room);
+    second = room.Active()->id;
+    room.ApplySolved(2, here, 1e-6, 1e-7, 30, 1e-4, -1, 3, 200, 2, 8);
+    ASSERT_TRUE(room.Save(path));
+  }
+  RoomMap room;
+  ASSERT_TRUE(room.Load(path));
+  std::filesystem::remove(path);
+  const auto level = Gravity(Eigen::Vector3d::UnitY());
+  room.OnBaseSeen(Config(3), level);
+  ASSERT_EQ(room.Active()->id, second);
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_TRUE(room.Base(2)->guest);
+  EXPECT_TRUE(room.Base(2)->worldFromBase.isApprox(here, 1e-9));
+  testNow += 1;
+  room.OnBaseSeen(Config(2), level);
+  EXPECT_EQ(room.Active()->id, second);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// Live: three views through the doorway joined two rooms of three stations each, one of them 5-7 cm off the other;
+// the room solver then called that room's stations knocked and relearned them, with the devices on them.
+TEST(RoomMap, ViewsOfBothRoomsGiveEachTheOthersStationSeenAndJoinNoRoomsOfSeveral) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  const std::string first = LearnTwoRoomsOfTwo(room);
+  const std::string second = room.Active()->id;
+  const Eigen::Isometry3d here = Pose(4, 0.5, -2, 40);
+  double time = 0;
+  const auto viewOfBoth = [&](const std::string& device, const Eigen::Isometry3d& base2) {
+    testNow += 0.5;
+    room.OnBaseLight(3, device, true);
+    room.OnBaseLight(2, device, true);
+    room.Observe(device, 3, 2, base2.inverse() * room.Base(3)->worldFromBase, 1e-5, 1e-6, time += 0.5);
+  };
+  for (const double aside : {0.0, 0.3, 0.6}) viewOfBoth(aside == 0.3 ? "controller" : "headset", Eigen::Translation3d(aside, 0, 0) * here);
+  EXPECT_EQ(room.Base(2), nullptr) << "views that disagree";
+  const Eigen::Isometry3d tilted = here * Eigen::AngleAxisd(1 * kRadiansPerDegree, Eigen::Vector3d::UnitX());
+  viewOfBoth("headset", tilted);
+  viewOfBoth("controller", tilted);
+  EXPECT_EQ(room.Base(2), nullptr);
+  viewOfBoth("headset", tilted);
+  const auto asViewed = [](const RoomBase* guest, const Eigen::Isometry3d& viewed) {
+    ASSERT_NE(guest, nullptr);
+    EXPECT_TRUE(guest->guest);
+    EXPECT_TRUE((guest->worldFromBase.rotation() * Eigen::Vector3d::UnitY()).isApprox(Eigen::Vector3d::UnitY(), 1e-9)) << "level as its own room has it";
+    EXPECT_LT((guest->worldFromBase.translation() - viewed.translation()).norm(), 0.1);
+    EXPECT_LT(Eigen::AngleAxisd(guest->worldFromBase.rotation().transpose() * viewed.rotation()).angle(), 1.5 * kRadiansPerDegree);
+  };
+  asViewed(room.Base(2), here);
+  EXPECT_EQ(room.Active()->id, second);
+  EXPECT_EQ(RoomCount(room), 2u);
+  EXPECT_EQ(room.Base(1), nullptr);
+  for (const double until = testNow + 3; testNow < until; testNow += 0.1) room.OnBaseLight(1, "headset", true);
+  ASSERT_EQ(room.Active()->id, first);
+  asViewed(room.Base(3), Pose(2, 0, 1, 90) * here.inverse());
+  EXPECT_EQ(room.Base(4), nullptr);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// A controller the next room's station lit well and this room's barely had that station creeping 5 cm a second,
+// its filter as sure of it as a view has to be: three views running placed it 1.2 m off, and the room solver,
+// starting from there, called the room's own station knocked.
+TEST(RoomMap, AStationPlacedByOneDevicesViewsIsProvisional) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  const std::string first = LearnTwoRoomsOfTwo(room);
+  const Eigen::Isometry3d here = Pose(4, 0.5, -2, 40);
+  double time = 0;
+  for (int i = 0; i < 3; ++i) {
+    testNow += 0.5;
+    room.OnBaseLight(3, "headset", true);
+    room.OnBaseLight(2, "headset", true);
+    room.Observe("headset", 3, 2, here.inverse() * room.Base(3)->worldFromBase, 1e-5, 1e-6, time += 0.5);
+  }
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_TRUE(room.Base(2)->guest);
+  EXPECT_TRUE(room.Base(2)->provisional);
+  const std::string path = ::testing::TempDir() + "provisional_guest_room.json";
+  ASSERT_TRUE(room.Save(path));
+  const auto stored = nlohmann::json::parse(ReadFile(path))["rooms"];
+  ASSERT_EQ(stored.size(), 2u);
+  for (const auto& storedRoom : stored) EXPECT_EQ(storedRoom["bases"].size(), 2u);
+  const uint32_t placedAs = room.Base(2)->epoch;
+  const Eigen::Isometry3d solved = Pose(4.4, 0.5, -2.6, 40);
+  room.ApplySolved(2, solved, 1e-6, 1e-7, 30, 1e-4, -1, 2, 1e9, 2, 3);
+  EXPECT_TRUE(room.Base(2)->provisional) << "seen with the room's own stations for 3 s";
+  room.ApplySolved(2, solved, 1e-6, 1e-7, 30, 1e-4, -1, 2, 1e9, 2, 5);
+  EXPECT_FALSE(room.Base(2)->provisional);
+  EXPECT_TRUE(room.Base(2)->guest);
+  EXPECT_TRUE(room.Base(2)->worldFromBase.isApprox(solved, 1e-9));
+  EXPECT_GT(room.Base(2)->epoch, placedAs);
+  for (const double until = testNow + 3; testNow < until; testNow += 0.1) room.OnBaseLight(1, "headset", true);
+  ASSERT_EQ(room.Active()->id, first);
+  EXPECT_EQ(room.Base(3), nullptr) << "the room not in use is given no station by one device";
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AStationPlacedByViewsBeforeBothRoomsAreLevelledIsProvisional) {
+  RoomMap::SetClockForTest(&TestClock);
+  for (bool firstLevelled : {true, false}) {
+    SCOPED_TRACE(firstLevelled ? "the room in use not levelled" : "the other room not levelled");
+    testNow += 100;
+    RoomMap room;
+    const std::string first = LearnTwoRoomsOfTwo(room, firstLevelled, !firstLevelled);
+    const Eigen::Isometry3d here = Pose(4, 0.5, -2, 40);
+    double time = 0;
+    const auto viewsOfBoth = [&] {
+      for (int i = 0; i < 3; ++i) {
+        for (const char* device : {"headset", "controller"}) {
+          testNow += 0.5;
+          room.OnBaseLight(3, device, true);
+          room.OnBaseLight(2, device, true);
+          room.Observe(device, 3, 2, here.inverse() * room.Base(3)->worldFromBase, 1e-5, 1e-6, time += 0.5);
+        }
+      }
+    };
+    viewsOfBoth();
+    ASSERT_NE(room.Base(2), nullptr);
+    EXPECT_TRUE(room.Base(2)->provisional);
+    EXPECT_EQ(RoomsPlacing(room, 2), 1u);
+    EXPECT_EQ(RoomsPlacing(room, 3), 1u);
+    if (!firstLevelled) {
+      for (const double until = testNow + 3; testNow < until; testNow += 0.1) room.OnBaseLight(1, "headset", true);
+      ASSERT_EQ(room.Active()->id, first);
+      EXPECT_EQ(room.Base(3), nullptr);
+      continue;
+    }
+    double levelTime = 200;
+    SettleLevel(room, 3, levelTime);
+    viewsOfBoth();
+    ASSERT_NE(room.Base(2), nullptr);
+    EXPECT_FALSE(room.Base(2)->provisional);
+    EXPECT_TRUE(room.Base(2)->guest);
+    EXPECT_EQ(RoomsPlacing(room, 2), 2u);
+    EXPECT_EQ(RoomsPlacing(room, 3), 2u);
+  }
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AProvisionalStationIsDroppedByLightThatContradictsItAndPlacedByASecondDevice) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  const std::string first = LearnTwoRoomsOfTwo(room);
+  const Eigen::Isometry3d here = Pose(4, 0.5, -2, 40);
+  double time = 0;
+  const auto viewOfBoth = [&](const std::string& device) {
+    testNow += 0.5;
+    room.OnBaseLight(3, device, true);
+    room.OnBaseLight(2, device, true);
+    room.Observe(device, 3, 2, here.inverse() * room.Base(3)->worldFromBase, 1e-5, 1e-6, time += 0.5);
+  };
+  for (int i = 0; i < 3; ++i) viewOfBoth("headset");
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_FALSE(room.DropProvisional(4)) << "one of the room's own";
+  EXPECT_TRUE(room.DropProvisional(2));
+  EXPECT_EQ(room.Base(2), nullptr);
+  for (int i = 0; i < 3; ++i) viewOfBoth("headset");
+  EXPECT_EQ(room.Base(2), nullptr) << "the same device's views, at once";
+  testNow += 60;
+  for (int i = 0; i < 30; ++i) viewOfBoth("headset");
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_TRUE(room.Base(2)->provisional) << "one device's views, however many";
+  viewOfBoth("controller");
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_FALSE(room.Base(2)->provisional);
+  EXPECT_FALSE(room.DropProvisional(2));
+  for (const double until = testNow + 3; testNow < until; testNow += 0.1) room.OnBaseLight(1, "headset", true);
+  ASSERT_EQ(room.Active()->id, first);
+  EXPECT_NE(room.Base(3), nullptr);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// A capture of a room of four stations, two of them hidden while the other two were learned and those then hidden
+// in turn, ended as two rooms with a station of each placed in the other, 3 deg off the level there, and called
+// knocked. Every pair of the four stations was seen together within a second of all four being in view.
+TEST(RoomMap, RoomsOfSeveralAreJoinedWhenTwoStationsOfEachAreSeenWithBothOfTheOthers) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  const std::string first = LearnTwoRoomsOfTwo(room);
+  const Eigen::Isometry3d firstFromSecond = Pose(4, 0.5, -2, 40) * Eigen::AngleAxisd(3 * kRadiansPerDegree, Eigen::Vector3d::UnitX());
+  const std::map<uint32_t, Eigen::Isometry3d> inFirst{{1, Eigen::Isometry3d::Identity()}, {2, Pose(2, 0, 1, 90)}};
+  const std::map<uint32_t, Eigen::Isometry3d> inSecond{{3, Eigen::Isometry3d::Identity()}, {4, Pose(-2, 0, 1, 90)}};
+  double time = 0;
+  const auto view = [&](uint32_t ofSecond, uint32_t ofFirst, double aside = 0) {
+    testNow += 0.5;
+    room.OnBaseLight(ofSecond, "headset", true);
+    room.OnBaseLight(ofFirst, "headset", true);
+    const Eigen::Isometry3d seen = Eigen::Translation3d(aside, 0, 0) * firstFromSecond.inverse() * inFirst.at(ofFirst);
+    room.Observe("headset", ofSecond, ofFirst, seen.inverse() * inSecond.at(ofSecond), 1e-5, 1e-6, time += 0.5);
+  };
+  for (int i = 0; i < 4; ++i)
+    for (const auto& [ofSecond, ofFirst] : {std::pair(3u, 1u), std::pair(3u, 2u), std::pair(4u, 1u)}) view(ofSecond, ofFirst);
+  EXPECT_EQ(RoomCount(room), 2u) << "one station of each seen with both of the other's, as through a doorway";
+  for (int i = 0; i < 3; ++i) view(4, 2, 0.3);
+  EXPECT_EQ(RoomCount(room), 2u) << "the fourth pair 30 cm off the other three";
+  view(4, 2);
+  view(4, 2);
+  EXPECT_EQ(RoomCount(room), 2u);
+  view(4, 2);
+  ASSERT_EQ(RoomCount(room), 1u);
+  EXPECT_EQ(room.Active()->id, first);
+  for (const auto& [serial, pose] : inSecond) {
+    ASSERT_NE(room.Base(serial), nullptr);
+    EXPECT_FALSE(room.Base(serial)->guest);
+    EXPECT_TRUE(room.Base(serial)->worldFromBase.isApprox(firstFromSecond * pose, 1e-9)) << "tilted as the views have it, not as its own room had it";
+  }
+  EXPECT_TRUE(room.Base(2)->worldFromBase.isApprox(inFirst.at(2), 1e-9));
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// The doorway's station, seen with this room's for a minute and one of its own by then, is seen with the next
+// room's other stations all the time: no view of two rooms.
+TEST(RoomMap, AStationBothRoomsOwnJoinsNoRooms) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  const std::string first = LearnTwoRoomsOfTwo(room);
+  room.OnBaseSeen(Config(5), Gravity(Eigen::Vector3d::UnitY()));
+  room.ApplySolved(5, Pose(-3, 0, -2, 0), 1e-6, 1e-7, 150, 1e-4);
+  for (const double until = testNow + 3; testNow < until; testNow += 0.1) room.OnBaseLight(1, "headset", true);
+  ASSERT_EQ(room.Active()->id, first);
+  const Eigen::Isometry3d firstFromSecond = Pose(4, 0.5, -2, 40);
+  const std::map<uint32_t, Eigen::Isometry3d> inSecond{{3, Eigen::Isometry3d::Identity()}, {4, Pose(-2, 0, 1, 90)}, {5, Pose(-3, 0, -2, 0)}};
+  double time = 0;
+  int views = 0;
+  const auto view = [&](uint32_t ofFirst, uint32_t ofSecond) {
+    testNow += 0.5;
+    const std::string device = views++ % 2 ? "controller" : "headset";
+    for (const uint32_t lit : {1u, 2u, ofFirst, ofSecond}) room.OnBaseLight(lit, device, true);
+    const Eigen::Isometry3d seen = firstFromSecond * inSecond.at(ofSecond);
+    room.Observe(device, ofFirst, ofSecond, seen.inverse() * room.Base(ofFirst)->worldFromBase, 1e-5, 1e-6, time += 0.5);
+  };
+  for (int i = 0; i < 3; ++i) view(1, 3);
+  ASSERT_NE(room.Base(3), nullptr);
+  ASSERT_TRUE(room.Base(3)->guest);
+  room.ApplySolved(3, room.Base(3)->worldFromBase, 1e-6, 1e-7, 150, 1e-4, -1, 2, 1e9, 2, 60);
+  ASSERT_FALSE(room.Base(3)->guest);
+  for (const uint32_t ofSecond : {4u, 5u})
+    for (int i = 0; i < 4; ++i)
+      for (const uint32_t ofFirst : {1u, 3u}) view(ofFirst, ofSecond);
+  EXPECT_EQ(RoomCount(room), 2u);
+  EXPECT_EQ(room.Active()->id, first);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// With five trackers in that room of four stations, three of the four pairs of stations came as a tracker's primary
+// base and an alternate; the fourth only as two alternates of one tracker.
+TEST(RoomMap, TwoAlternateBasesOfDifferentRoomsAreAViewOfBoth) {
+  RoomMap::SetClockForTest(&TestClock);
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+  RoomMap room;
+  const std::string first = LearnTwoRoomsOfTwo(room);
+  for (const double until = testNow + 3; testNow < until; testNow += 0.1) room.OnBaseLight(1, "headset", true);
+  ASSERT_EQ(room.Active()->id, first);
+  DeviceTracker tracker("headset", model, &room);
+  for (const uint32_t serial : {1u, 2u, 3u, 4u}) tracker.OnBaseConfig(Config(serial), {});
+  const Eigen::Isometry3d firstFromSecond = Pose(4, 0.5, -2, 40);
+  const std::map<uint32_t, Eigen::Isometry3d> inFirst{{2, Pose(2, 0, 1, 90)}, {3, firstFromSecond}, {4, firstFromSecond * Pose(-2, 0, 1, 90)}};
+  for (int round = 0; round < 6; ++round) {
+    EXPECT_EQ(RoomCount(room), 2u);
+    EXPECT_EQ(room.Base(3), nullptr);
+    const bool litTogether = round >= 3;
+    testNow += 0.5;
+    LighthouseDirect::Seed seed;
+    seed.base = 1; seed.calibrated = true; seed.time = 10.0 + 0.5 * round;
+    seed.baseFromImu.translation() = Eigen::Vector3d(0, 0, -2);
+    ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(seed));
+    for (const auto& [serial, pose] : inFirst) ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).AddKnownAltBase(serial, pose.inverse(), 1e-5, 1e-6));
+    DeviceTrackerTestAccess::Filter(tracker).updateCount = 300;
+    for (const uint32_t serial : {1u, 2u, 3u, 4u}) room.OnBaseLight(serial, "headset", true);
+    for (const uint32_t one : {1u, 2u})
+      for (const uint32_t other : {3u, 4u}) DeviceTrackerTestAccess::UsedTogether(tracker, one, other, litTogether ? seed.time : seed.time - 1);
+    DeviceTrackerTestAccess::Sync(tracker);
+  }
+  EXPECT_EQ(RoomCount(room), 1u);
+  ASSERT_NE(room.Base(4), nullptr);
+  EXPECT_TRUE(room.Base(4)->worldFromBase.isApprox(inFirst.at(4), 1e-6));
+  RoomMap::SetClockForTest(nullptr);
+}
+
 // A tracker left in the other room, lying still, kept that room's light coming: the room the player walked into
 // was never used.
 TEST(RoomMap, ADeviceNotInUseDoesNotHoldARoom) {
@@ -2623,8 +3140,8 @@ TEST(RoomMap, AStationSeenFromBothRoomsHoldsNeither) {
     room.OnBaseLight(0x22, "right hand", true);
   }
   ASSERT_NE(room.Active()->id, first) << "the hand sees only the second room";
-  room.ApplySolved(0x33, Pose(-2, 2, 0, 0), 1e-6, 1e-7, 150, 1e-4, -1, 3, 200, 3, 20);
-  EXPECT_EQ(room.Base(0x33), nullptr) << "seen with this room's station a few times";
+  room.ApplySolved(0x33, Pose(-2, 2, 0, 0), 1e-6, 1e-7, 150, 1e-4, -1, 3, 200, 3, 2);
+  EXPECT_EQ(room.Base(0x33), nullptr) << "seen with this room's station in passing";
   room.ApplySolved(0x33, Pose(-2, 2, 0, 0), 1e-6, 1e-7, 150, 1e-4, -1, 2, 120, 2, 90);
   ASSERT_NE(room.Base(0x33), nullptr);
   const std::string second = room.Active()->id;
@@ -2684,6 +3201,35 @@ TEST(RoomMap, StaleRoomIsNotChosenAgainByItsOriginsLight) {
   }
   EXPECT_EQ(room.Active()->id, fresh);
   EXPECT_TRUE(room.Empty());
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// The new room has its origin but not yet base 2, which only the stale room has.
+TEST(RoomMap, StaleRoomIsNotChosenAgainByItsOtherBase) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = WriteRoomWithTurnedOrigin();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(path));
+  std::filesystem::remove(path);
+  room.OnBaseSeen(Config(1), Gravity(kMounted));
+  const std::string fresh = room.Active()->id;
+  ASSERT_TRUE(room.EstablishOrigin(1, TiltFromUp(kMounted), 1e-6));
+  room.OnBaseLight(1);
+  testNow += 0.5;
+  room.OnBaseSeen(Config(2), Gravity(kUpright));
+  room.OnBaseLight(2);
+  testNow += 2.5;
+  room.OnBaseLight(2);
+  EXPECT_EQ(room.Active()->id, fresh) << "by light";
+  EXPECT_EQ(room.Base(2), nullptr);
+  testNow += 30;
+  room.OnBaseSeen(Config(2), Gravity(kUpright));
+  ASSERT_EQ(room.Active()->id, fresh) << "by OOTX";
+  EXPECT_EQ(room.Base(2), nullptr);
+  EXPECT_EQ(RoomCount(room), 2u);
+  for (uint32_t base : {1u, 2u}) room.OnBaseLight(base, "dev");
+  room.Observe("dev", 1, 2, Pose(3, 0.5, -2, 40).inverse() * room.Base(1)->worldFromBase, 1e-5, 1e-6, 0.0);
+  EXPECT_NE(room.Base(2), nullptr);
   RoomMap::SetClockForTest(nullptr);
 }
 
@@ -2767,6 +3313,112 @@ TEST(RoomMap, TurnedOriginIsFoundAfterARecalledFirstSighting) {
   testNow += 3;
   room.OnBaseSeen(Config(1), Gravity(kMounted));
   EXPECT_TRUE(room.Empty());
+  RoomMap::SetClockForTest(nullptr);
+}
+
+namespace {
+const Eigen::Vector3d kLevel(0, 1, 0), kTurned(0, 0.94, 0.34);
+// Needs the test clock.
+std::string WriteRoomWithBaseTwo(const std::string& name, uint32_t origin) {
+  const auto path = TempRoomPath(name);
+  RoomMap room;
+  room.OnBaseSeen(Config(origin), Gravity(kLevel));
+  EXPECT_TRUE(room.EstablishOrigin(origin, {0.0, 0.0}, 1e-6));
+  room.OnBaseSeen(Config(2), Gravity(kLevel));
+  room.ApplySolved(2, Pose(3, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4);
+  EXPECT_TRUE(room.Save(path));
+  testNow += 10;
+  return path;
+}
+}  // namespace
+
+TEST(RoomMap, BaseTurnedWhileNothingRanIsRelearnedFromItsFirstLiveFrame) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = WriteRoomWithBaseTwo("turned-base", 1);
+  RoomMap room;
+  ASSERT_TRUE(room.Load(path));
+  std::filesystem::remove(path);
+  room.OnBaseSeen(Config(1), Gravity(kLevel, true));
+  room.OnBaseSeen(Config(2), Gravity(kLevel, true));
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_FALSE(room.Base(2)->relearn);
+  testNow += 9;
+  room.OnBaseSeen(Config(2), Gravity(kTurned));
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_TRUE(room.Base(2)->relearn);
+  EXPECT_EQ(RoomCount(room), 1u);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, BaseTurnedWhileNothingRanKeepsItsRoomWhenSeenAlone) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = WriteRoomWithBaseTwo("turned-alone", 1);
+  for (const bool recalledFirst : {true, false}) {
+    RoomMap room;
+    ASSERT_TRUE(room.Load(path));
+    if (recalledFirst) {
+      room.OnBaseSeen(Config(2), Gravity(kLevel, true));
+      room.OnBaseLight(2);
+      testNow += 9;
+    }
+    for (int i = 0; i < 3; ++i) {
+      room.OnBaseSeen(Config(2), Gravity(kTurned));
+      room.OnBaseLight(2);
+      testNow += 9;
+    }
+    ASSERT_NE(room.Base(2), nullptr) << recalledFirst;
+    EXPECT_TRUE(room.Base(2)->relearn) << recalledFirst;
+    EXPECT_NE(room.Base(1), nullptr) << recalledFirst;
+    EXPECT_EQ(RoomCount(room), 1u) << recalledFirst;
+  }
+  std::filesystem::remove(path);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, TurnHeardFromAnotherRoomIsRelearnedOnEnteringIt) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto b = WriteRoomWithBaseTwo("turned-b", 3);
+  const auto a = TempRoomPath("turned-a");
+  {
+    RoomMap room;
+    room.OnBaseSeen(Config(1), Gravity(kLevel));
+    ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+    ASSERT_TRUE(room.Save(a));
+  }
+  RoomMap room;
+  ASSERT_TRUE(room.Load(MergeRooms(a, b)));
+  std::filesystem::remove(a);
+  room.OnBaseSeen(Config(1), Gravity(kLevel));
+  room.OnBaseLight(1, "hmd", true);
+  const std::string first = room.Active()->id;
+  room.OnBaseSeen(Config(2), Gravity(kTurned));
+  room.OnBaseLight(2, "tracker", false);
+  ASSERT_EQ(room.Active()->id, first);
+  testNow += 30;
+  room.OnBaseSeen(Config(3), Gravity(kLevel));
+  room.OnBaseLight(3, "hmd", true);
+  ASSERT_NE(room.Active()->id, first);
+  ASSERT_NE(room.Base(2), nullptr);
+  EXPECT_TRUE(room.Base(2)->relearn);
+  EXPECT_EQ(RoomCount(room), 2u);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, OriginTurnedWhileNothingRanIsRelearnedAgainstAnotherBase) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = WriteRoomWithBaseTwo("turned-origin", 1);
+  for (const bool recalledFirst : {true, false}) {
+    RoomMap room;
+    ASSERT_TRUE(room.Load(path));
+    if (recalledFirst) room.OnBaseSeen(Config(1), Gravity(kLevel, true));
+    testNow += 9;
+    room.OnBaseSeen(Config(1), Gravity(kTurned));
+    EXPECT_TRUE(room.OriginRelearning()) << recalledFirst;
+    EXPECT_NE(room.Base(1), nullptr) << recalledFirst;
+    EXPECT_NE(room.Base(2), nullptr) << recalledFirst;
+    EXPECT_EQ(RoomCount(room), 1u) << recalledFirst;
+  }
+  std::filesystem::remove(path);
   RoomMap::SetClockForTest(nullptr);
 }
 
@@ -2873,6 +3525,111 @@ TEST(RoomMap, AnOriginRelearnDoesNotCarryOverToTheOtherRoom) {
   RoomMap::SetClockForTest(nullptr);
 }
 
+// The room in use (origin 1, base 2) was learned again without base 3; an older room of the same place has all three.
+TEST(RoomMap, LightDoesNotGoBackToAnOlderRoomOfTheSamePlace) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto older = TempRoomPath("older"), newer = TempRoomPath("newer");
+  for (const auto& path : {older, newer}) {
+    RoomMap room;
+    room.OnBaseSeen(Config(1), {});
+    ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+    room.OnBaseSeen(Config(2), {});
+    room.ApplySolved(2, Pose(3, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4);
+    if (path == older) {
+      room.OnBaseSeen(Config(3), {});
+      room.ApplySolved(3, Pose(-2, 0.4, 1, 120), 1e-6, 1e-7, 150, 1e-4);
+    }
+    ASSERT_TRUE(room.Save(path));
+    testNow += 10;
+  }
+  RoomMap room;
+  ASSERT_TRUE(room.Load(MergeRooms(older, newer)));
+  std::filesystem::remove(older);
+  room.OnBaseSeen(Config(1), {});
+  room.OnBaseSeen(Config(2), {});
+  ASSERT_EQ(room.Base(3), nullptr);
+  room.OnBaseLight(1);
+  room.OnBaseLight(2);
+  testNow += 1;
+  room.OnBaseSeen(Config(3), {});
+  for (int i = 0; i < 6; ++i) {
+    room.OnBaseLight(3);
+    testNow += 0.5;
+  }
+  EXPECT_EQ(room.Base(3), nullptr);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// As above, with the headset in use: its first light from base 3 went to the older room at once. Base 3 is then
+// placed in the room in use, though the older room has it.
+TEST(RoomMap, ABaseAnOlderRoomOfTheSamePlaceHasJoinsTheRoomInUse) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto older = TempRoomPath("older"), newer = TempRoomPath("newer");
+  for (const auto& path : {older, newer}) {
+    RoomMap room;
+    room.OnBaseSeen(Config(1), {});
+    ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+    room.OnBaseSeen(Config(2), {});
+    room.ApplySolved(2, Pose(3, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4);
+    if (path == older) {
+      room.OnBaseSeen(Config(3), {});
+      room.ApplySolved(3, Pose(-2, 0.4, 1, 120), 1e-6, 1e-7, 150, 1e-4);
+    }
+    ASSERT_TRUE(room.Save(path));
+    testNow += 10;
+  }
+  RoomMap room;
+  ASSERT_TRUE(room.Load(MergeRooms(older, newer)));
+  std::filesystem::remove(older);
+  room.OnBaseSeen(Config(1), {});
+  room.OnBaseSeen(Config(2), {});
+  room.OnBaseSeen(Config(3), {});
+  const std::string inUse = room.Active()->id;
+  ASSERT_EQ(room.Base(3), nullptr);
+  for (uint32_t base : {1u, 2u, 3u}) room.OnBaseLight(base, "headset", true);
+  EXPECT_EQ(room.Active()->id, inUse);
+  room.Observe("headset", 1, 3, Pose(-2, 0.4, 1, 120).inverse() * room.Base(1)->worldFromBase, 1e-5, 1e-6, 0.0);
+  EXPECT_EQ(room.Active()->id, inUse);
+  EXPECT_NE(room.Base(3), nullptr);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// The older room is of two places, as a SteamVR universe holding both rooms is.
+TEST(RoomMap, AnOlderRoomIsUsedForItsStationSeenAlone) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto older = TempRoomPath("older"), newer = TempRoomPath("newer");
+  for (const auto& path : {older, newer}) {
+    RoomMap room;
+    room.OnBaseSeen(Config(1), {});
+    ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+    room.OnBaseSeen(Config(2), {});
+    room.ApplySolved(2, Pose(3, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4);
+    if (path == older) {
+      room.OnBaseSeen(Config(3), {});
+      room.ApplySolved(3, Pose(-2, 0.4, 1, 120), 1e-6, 1e-7, 150, 1e-4);
+    }
+    ASSERT_TRUE(room.Save(path));
+    testNow += 10;
+  }
+  RoomMap room;
+  ASSERT_TRUE(room.Load(MergeRooms(older, newer)));
+  std::filesystem::remove(older);
+  for (uint32_t base : {1u, 2u, 3u}) room.OnBaseSeen(Config(base), {});
+  const std::string inUse = room.Active()->id;
+  ASSERT_EQ(room.Base(3), nullptr);
+  for (uint32_t base : {1u, 2u}) room.OnBaseLight(base, "headset", true);
+  const auto seeOnlyBase3For = [&](double seconds) {
+    for (const double until = testNow + seconds; testNow < until; testNow += 0.1) room.OnBaseLight(3, "headset", true);
+  };
+  seeOnlyBase3For(1.5);
+  EXPECT_EQ(room.Active()->id, inUse);
+  seeOnlyBase3For(1);
+  EXPECT_NE(room.Active()->id, inUse);
+  EXPECT_NE(room.Base(3), nullptr);
+  EXPECT_EQ(RoomCount(room), 2u);
+  RoomMap::SetClockForTest(nullptr);
+}
+
 // The headset sees only a base no room has yet, for longer than its room's light counts; a tracker left in the
 // other room decodes that room's OOTX.
 TEST(RoomMap, AnotherRoomsOotxDoesNotStartAThirdRoom) {
@@ -2889,6 +3646,428 @@ TEST(RoomMap, AnotherRoomsOotxDoesNotStartAThirdRoom) {
   room.OnBaseSeen(Config(0x22), {});
   EXPECT_EQ(room.Active()->id, first);
   EXPECT_EQ(RoomCount(room), 2u);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AnUnknownStationSeenAloneStartsARoomOfItsOwn) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  const std::string first = room.Active()->id;
+  room.OnBaseSeen(Config(3), {});
+  const auto seeOnlyBase3For = [&](double seconds) {
+    for (const double until = testNow + seconds; testNow < until; testNow += 0.1) room.OnBaseLight(3, "headset", true);
+  };
+  seeOnlyBase3For(4);
+  EXPECT_EQ(room.Active()->id, first);
+  seeOnlyBase3For(2);
+  EXPECT_NE(room.Active()->id, first);
+  EXPECT_EQ(RoomCount(room), 2u);
+  ASSERT_TRUE(room.EstablishOrigin(3, {0.0, 0.0}, 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  testNow += 3;
+  room.OnBaseLight(1, "headset", true);
+  EXPECT_EQ(room.Active()->id, first);
+  EXPECT_EQ(room.Base(3), nullptr);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// The stale room has this room's station and the next room's alike, as a SteamVR universe of both rooms does.
+TEST(RoomMap, AStationOnlyAStaleRoomHasStartsARoomWhenSeenAlone) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = WriteRoomWithTurnedOrigin();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(path));
+  std::filesystem::remove(path);
+  room.OnBaseSeen(Config(1), Gravity(kMounted));
+  ASSERT_TRUE(room.EstablishOrigin(1, TiltFromUp(kMounted), 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  const std::string first = room.Active()->id;
+  room.OnBaseSeen(Config(2), Gravity(kUpright));
+  const auto seeOnlyBase2For = [&](double seconds) {
+    for (const double until = testNow + seconds; testNow < until; testNow += 0.1) room.OnBaseLight(2, "headset", true);
+  };
+  seeOnlyBase2For(4);
+  EXPECT_EQ(room.Active()->id, first);
+  seeOnlyBase2For(2);
+  EXPECT_NE(room.Active()->id, first);
+  EXPECT_EQ(RoomCount(room), 3u);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+namespace {
+// Stations 1 and 2 are of the room the headset starts in, 3 of the next room: no device sees it with them. Station 4
+// is of a third room, and 9 is no longer there.
+struct StoredRooms {
+  std::string name;
+  // Oldest first, each room's first station its origin.
+  std::vector<std::vector<uint32_t>> learned;
+  std::vector<std::vector<uint32_t>> universes;
+  std::set<uint32_t> turnedSince = {};
+};
+const std::vector<StoredRooms> kStoredRooms = {
+    {"nothing", {}, {}},
+    {"this room", {{1, 2}}, {}},
+    {"the next room", {{3}}, {}},
+    {"each room", {{3}, {1, 2}}, {}},
+    {"each room and a third", {{4}, {3}, {1, 2}}, {}},
+    {"each room, both with station 2", {{3, 2}, {1, 2}}, {}},
+    {"one room of both", {{1, 2, 3}}, {}},
+    {"one room of both, and this room learned again", {{1, 2, 3}, {1, 2}}, {}},
+    {"one room of both, and the next room learned again", {{1, 2, 3}, {3}}, {}},
+    {"this room with a station that is gone", {{1, 2, 9}}, {}},
+    {"this room and a room of a station that is gone", {{9}, {1, 2}}, {}},
+    {"this room and an empty room", {{1, 2}, {}}, {}},
+    {"this room, its origin turned since", {{1, 2}}, {}, {1}},
+    {"this room, its other station turned since", {{1, 2}}, {}, {2}},
+    {"this room, both stations turned since", {{1, 2}}, {}, {1, 2}},
+    {"each room, the next room's station turned since", {{3}, {1, 2}}, {}, {3}},
+    {"one room of both, the next room's station turned since", {{1, 2, 3}}, {}, {3}},
+    {"one room of both, its origin turned since", {{1, 2, 3}}, {}, {1}},
+    {"one room of both, this room's stations turned since", {{1, 2, 3}}, {}, {1, 2}},
+    {"one room of both, every station turned since", {{1, 2, 3}}, {}, {1, 2, 3}},
+    {"a universe of both", {}, {{1, 2, 3}}},
+    {"a universe of both, its origin in the next room", {}, {{3, 2, 1}}},
+    {"a universe of both, its origin turned since", {}, {{1, 2, 3}}, {1}},
+    {"a universe of both, the next room's station turned since", {}, {{1, 2, 3}}, {3}},
+    {"a universe of both, every station turned since", {}, {{1, 2, 3}}, {1, 2, 3}},
+    {"a universe of both and a station that is gone", {}, {{1, 2, 3, 9}}},
+    {"a universe of this room", {}, {{1, 2}}},
+    {"a universe of the next room", {}, {{3}}},
+    {"a universe of each room", {}, {{1, 2}, {3}}},
+    {"a universe of both and one of this room", {}, {{1, 2, 3}, {1, 2}}},
+    {"a universe of both and one of the next room", {}, {{1, 2, 3}, {3}}},
+    {"this room and a universe of both", {{1, 2}}, {{1, 2, 3}}},
+    {"this room and a universe of both, its origin in the next room", {{1, 2}}, {{3, 2, 1}}},
+    {"this room and a universe of both, its origin in the next room and turned since", {{1, 2}}, {{3, 2, 1}}, {3}},
+    {"this room and a universe of both, the next room's station turned since", {{1, 2}}, {{1, 2, 3}}, {3}},
+    {"this room and a universe of both, this room's other station turned since", {{1, 2}}, {{1, 2, 3}}, {2}},
+    {"this room and a universe of both, every station turned since", {{1, 2}}, {{1, 2, 3}}, {1, 2, 3}},
+    {"this room and a universe of both and a station that is gone", {{1, 2}}, {{1, 2, 3, 9}}},
+    {"this room with a station the universe of both lacks", {{1, 2, 9}}, {{1, 2, 3}}},
+    {"this room and a universe of one of its stations and the next room", {{1, 2}}, {{2, 3}}},
+    {"this room and a universe of it", {{1, 2}}, {{1, 2}}},
+    {"this room and a universe of the next room", {{1, 2}}, {{3}}},
+    {"this room and a universe of each room", {{1, 2}}, {{1, 2}, {3}}},
+    {"this room and two universes of both", {{1, 2}}, {{1, 2, 3}, {3, 2, 1}}},
+    {"the next room and a universe of both", {{3}}, {{1, 2, 3}}},
+    {"each room and a universe of both", {{3}, {1, 2}}, {{1, 2, 3}}},
+    {"one room of both and a universe of both", {{1, 2, 3}}, {{1, 2, 3}}},
+    {"this room, its origin turned since, and a universe of both", {{1, 2}}, {{1, 2, 3}}, {1}},
+    {"each room, the next room's station turned since, and a universe of both", {{3}, {1, 2}}, {{1, 2, 3}}, {3}},
+};
+std::string WriteLearnedRoom(const std::vector<uint32_t>& bases, const std::string& name) {
+  const auto tilt = TiltFromUp(kUpright);
+  RoomMap room;
+  // The room a first station starts is stored empty until a device gives it its origin.
+  if (bases.empty()) room.OnBaseSeen(Config(8), Gravity(kUpright));
+  for (uint32_t base : bases) {
+    room.OnBaseSeen(Config(base), Gravity(kUpright));
+    if (base == bases.front()) {
+      EXPECT_TRUE(room.EstablishOrigin(base, tilt, 1e-6));
+    } else {
+      Eigen::Isometry3d standing = Pose(1.5 * base, 0.5, -2, 40);
+      standing.rotate(Leveling(tilt[0], tilt[1], 0));
+      room.ApplySolved(base, standing, 1e-6, 1e-7, 150, 1e-4);
+    }
+  }
+  const auto path = TempRoomPath(name);
+  EXPECT_TRUE(room.Save(path));
+  testNow += 10;
+  return path;
+}
+std::string SteamUniverses(const std::vector<std::vector<uint32_t>>& universes) {
+  const auto tilt = TiltFromUp(kUpright);
+  auto known = nlohmann::json::array();
+  for (const auto& bases : universes) {
+    auto stations = nlohmann::json::array();
+    for (uint32_t base : bases) {
+      const double x = base == bases.front() ? 0.0 : 1.5 * base;
+      stations.push_back({{"base_serial_number", base}, {"target_pose", {{"pose", {0, 0, 0, 1, x, 0, 0}}, {"variance", 0}}}});
+    }
+    known.push_back({{"id", std::to_string(77 + known.size())}, {"tilt", {{"pitch", tilt[0]}, {"roll", tilt[1]}}}, {"base_stations", stations}});
+  }
+  return nlohmann::json{{"known_universes", known}}.dump();
+}
+}  // namespace
+
+TEST(RoomMap, AStationSeenAloneGetsAPlaceWhateverIsStored) {
+  RoomMap::SetClockForTest(&TestClock);
+  for (const auto& stored : kStoredRooms) {
+    for (bool trackerLeftBehind : {false, true}) {
+      SCOPED_TRACE("stored: " + stored.name + (trackerLeftBehind ? ", with a tracker left in the first room" : ""));
+      testNow += 100;
+      RoomMap room;
+      if (!stored.learned.empty()) {
+        const auto path = WriteLearnedRoom(stored.learned.front(), "stored");
+        for (const auto& bases : stored.learned | std::views::drop(1)) MergeRooms(path, WriteLearnedRoom(bases, "stored-next"));
+        ASSERT_TRUE(room.Load(path));
+        std::filesystem::remove(path);
+      }
+      if (!stored.universes.empty()) ASSERT_TRUE(room.ImportSteamDatabase(SteamUniverses(stored.universes)));
+      const auto ootx = [&](uint32_t base) {
+        room.OnBaseSeen(Config(base), Gravity(stored.turnedSince.contains(base) ? kMounted : kUpright));
+      };
+      const auto lightFor = [&](std::initializer_list<uint32_t> bases, double seconds) {
+        for (const double until = testNow + seconds; testNow < until; testNow += 0.1) {
+          for (uint32_t base : bases) room.OnBaseLight(base, "headset", true);
+          if (trackerLeftBehind) room.OnBaseLight(1, "tracker", false);
+        }
+      };
+      const auto placed = [&](uint32_t base) {
+        return room.Base(base) || room.EstablishOrigin(base, TiltFromUp(stored.turnedSince.contains(base) ? kMounted : kUpright), 1e-6);
+      };
+
+      for (uint32_t base : {1u, 2u}) ootx(base);
+      lightFor({1, 2}, 1);
+      ASSERT_TRUE(placed(1));
+      const size_t emptyRooms = RoomCount(room, true);
+
+      ootx(3);
+      lightFor({3}, 6);
+      EXPECT_TRUE(placed(3));
+      const std::string next = room.Active()->id;
+      lightFor({3}, 2);
+      EXPECT_EQ(room.Active()->id, next);
+      EXPECT_NE(room.Base(3), nullptr);
+
+      lightFor({1, 2}, 6);
+      EXPECT_TRUE(placed(1));
+      lightFor({3}, 6);
+      EXPECT_NE(room.Base(3), nullptr);
+
+      const size_t rooms = RoomCount(room);
+      lightFor({1, 2}, 6);
+      EXPECT_NE(room.Base(1), nullptr);
+      lightFor({3}, 6);
+      EXPECT_NE(room.Base(3), nullptr);
+      EXPECT_EQ(RoomCount(room), rooms);
+      EXPECT_LE(RoomCount(room, true), emptyRooms);
+    }
+  }
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// A tracker left lying elsewhere hears another station no room has: each time, the headset's wait started over.
+TEST(RoomMap, AStationHeardByADeviceNotInUseDoesNotDelayANewRoom) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  const std::string first = room.Active()->id;
+  room.OnBaseSeen(Config(3), {});
+  room.OnBaseSeen(Config(4), {});
+  for (const double until = testNow + 6; testNow < until; testNow += 0.1) {
+    room.OnBaseLight(3, "headset", true);
+    room.OnBaseLight(4, "left behind", false);
+    room.OnBaseSeen(Config(4), {});
+  }
+  EXPECT_NE(room.Active()->id, first);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AStationAnotherRoomHasIsNotANewRoomsOrigin) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  const std::string first = room.Active()->id;
+  room.OnBaseSeen(Config(3), {});
+  for (const double until = testNow + 6; testNow < until; testNow += 0.1) room.OnBaseLight(3, "headset", true);
+  ASSERT_NE(room.Active()->id, first);
+  EXPECT_FALSE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  EXPECT_TRUE(room.EstablishOrigin(3, {0.0, 0.0}, 1e-6));
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AStationSeenBetweenTheRoomsOwnStartsNoRoom) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  room.OnBaseSeen(Config(3), {});
+  for (int turn = 0; turn < 5; ++turn) {
+    for (const double until = testNow + 4; testNow < until; testNow += 0.1) room.OnBaseLight(3, "headset", true);
+    room.OnBaseLight(1, "headset", true);
+  }
+  for (const double until = testNow + 10; testNow < until; testNow += 0.1) {
+    room.OnBaseLight(3, "headset", true);
+    room.OnBaseLight(1, "left hand", true);
+  }
+  for (const double until = testNow + 10; testNow < until; testNow += 0.1) room.OnBaseLight(3, "left behind", false);
+  EXPECT_EQ(RoomCount(room), 1u);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, ARoomSplitOffIsJoinedAgainLevelAsItWas) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  const std::string first = room.Active()->id;
+  room.OnBaseSeen(Config(3), {});
+  for (const double until = testNow + 6; testNow < until; testNow += 0.1) room.OnBaseLight(3, "headset", true);
+  ASSERT_NE(room.Active()->id, first);
+  ASSERT_TRUE(room.EstablishOrigin(3, {0.0, 0.0}, 1e-6));
+  const Eigen::Isometry3d base3 = Pose(3, 0.5, -2, 40);
+  const Eigen::Isometry3d tilted = base3 * Eigen::AngleAxisd(1 * kRadiansPerDegree, Eigen::Vector3d::UnitX());
+  const auto viewOfBoth = [&](const std::string& device, double time) {
+    testNow += 0.5;
+    room.OnBaseLight(1, device, true);
+    room.OnBaseLight(3, device, true);
+    room.Observe(device, 3, 1, tilted, 1e-5, 1e-6, time);
+  };
+  viewOfBoth("headset", 0.0);
+  viewOfBoth("controller", 0.5);
+  EXPECT_EQ(RoomCount(room), 2u);
+  viewOfBoth("headset", 1.0);
+  ASSERT_EQ(RoomCount(room), 1u);
+  EXPECT_EQ(room.Active()->id, first);
+  ASSERT_NE(room.Base(3), nullptr);
+  const Eigen::Isometry3d& joined = room.Base(3)->worldFromBase;
+  EXPECT_TRUE((joined.rotation() * Eigen::Vector3d::UnitY()).isApprox(Eigen::Vector3d::UnitY(), 1e-9));
+  EXPECT_LT((joined.translation() - base3.translation()).norm(), 0.1);
+  EXPECT_LT(Eigen::AngleAxisd(joined.rotation().transpose() * base3.rotation()).angle(), 1 * kRadiansPerDegree);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// A headset used alone has no second device to say the same as its views.
+TEST(RoomMap, ARoomSplitOffIsJoinedByOneDevicesViewsOnceTheyHaveStoppedMoving) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  const std::string first = room.Active()->id;
+  room.OnBaseSeen(Config(3), {});
+  for (const double until = testNow + 6; testNow < until; testNow += 0.1) room.OnBaseLight(3, "headset", true);
+  ASSERT_NE(room.Active()->id, first);
+  ASSERT_TRUE(room.EstablishOrigin(3, {0.0, 0.0}, 1e-6));
+  const Eigen::Isometry3d base3 = Pose(3, 0.5, -2, 40);
+  double time = 0;
+  const auto viewOfBoth = [&](double aside) {
+    testNow += 0.5;
+    room.OnBaseLight(1, "headset", true);
+    room.OnBaseLight(3, "headset", true);
+    room.Observe("headset", 3, 1, Eigen::Translation3d(aside, 0, 0) * base3, 1e-5, 1e-6, time += 0.5);
+  };
+  for (int i = 0; i < 40; ++i) viewOfBoth(0.01 * i);
+  EXPECT_EQ(RoomCount(room), 2u) << "creeping 2 cm a second";
+  for (int i = 0; i < 19; ++i) viewOfBoth(0.6);
+  EXPECT_EQ(RoomCount(room), 2u);
+  viewOfBoth(0.6);
+  ASSERT_EQ(RoomCount(room), 1u);
+  EXPECT_EQ(room.Active()->id, first);
+  ASSERT_NE(room.Base(3), nullptr);
+  EXPECT_LT((room.Base(3)->worldFromBase.translation() - (Eigen::Translation3d(0.6, 0, 0) * base3).translation()).norm(), 0.01);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// The older room had only a tracker lying in it; the worn devices levelled the newer one.
+TEST(RoomMap, TheJoinedRoomIsTheOneMoreEstimatesLevelled) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  const std::string first = room.Active()->id;
+  room.OnBaseSeen(Config(3), {});
+  for (const double until = testNow + 6; testNow < until; testNow += 0.1) room.OnBaseLight(3, "headset", true);
+  ASSERT_NE(room.Active()->id, first);
+  const std::string second = room.Active()->id;
+  ASSERT_TRUE(room.EstablishOrigin(3, {0.0, 0.0}, 1.5e-4));
+  for (double t = 100; t < 110; t += 0.01) {
+    room.Advance(t);
+    room.RefineOriginTilt(3, {2 * kRadiansPerDegree, 0}, 1e-6, t, true, "headset");
+  }
+  ASSERT_GT(room.Base(3)->levelSamples, 0);
+  const Eigen::Matrix3d level = room.Base(3)->worldFromBase.rotation();
+  const Eigen::Isometry3d base3 = Pose(3, 0.5, -2, 40);
+  for (int view = 0; view < 3; ++view) {
+    testNow += 0.5;
+    const std::string device = view == 1 ? "controller" : "headset";
+    room.OnBaseLight(1, device, true);
+    room.OnBaseLight(3, device, true);
+    room.Observe(device, 3, 1, base3, 1e-5, 1e-6, 0.5 * view);
+  }
+  ASSERT_EQ(RoomCount(room), 1u);
+  EXPECT_EQ(room.Active()->id, second);
+  ASSERT_NE(room.Base(3), nullptr);
+  EXPECT_TRUE(room.Base(3)->origin);
+  EXPECT_TRUE(room.Base(3)->worldFromBase.rotation().isApprox(level, 1e-9));
+  ASSERT_NE(room.Base(1), nullptr);
+  EXPECT_TRUE((room.Base(1)->worldFromBase.rotation() * Eigen::Vector3d::UnitY()).isApprox(Eigen::Vector3d::UnitY(), 1e-9));
+  EXPECT_LT((room.Base(1)->worldFromBase.translation() - base3.inverse().translation()).norm(), 0.2);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, ViewsThatDisagreeJoinNoRooms) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseLight(1, "headset", true);
+  room.OnBaseSeen(Config(3), {});
+  for (const double until = testNow + 6; testNow < until; testNow += 0.1) room.OnBaseLight(3, "headset", true);
+  ASSERT_TRUE(room.EstablishOrigin(3, {0.0, 0.0}, 1e-6));
+  for (int view = 0; view < 6; ++view) {
+    testNow += 0.5;
+    room.OnBaseLight(1, "headset", true);
+    room.OnBaseLight(3, "headset", true);
+    room.Observe("headset", 3, 1, Pose(3 + 0.2 * view, 0.5, -2, 40), 1e-5, 1e-6, 0.5 * view);
+  }
+  EXPECT_EQ(RoomCount(room), 2u);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AStationIsPlacedOnlyWhileTheDeviceHasLightFromBothStations) {
+  RoomMap::SetClockForTest(&TestClock);
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseSeen(Config(2), {});
+  const Eigen::Isometry3d altFromPrimary = Pose(3, 0.5, -2, 40).inverse() * room.Base(1)->worldFromBase;
+  room.OnBaseLight(1, "dev");
+  testNow += 2 * RoomMap::kLitNowFor;
+  room.OnBaseLight(2, "dev");
+  room.Observe("dev", 1, 2, altFromPrimary, 1e-5, 1e-6, 0.0);
+  EXPECT_EQ(room.Base(2), nullptr) << "base 1's pose was carried on from its last light";
+  room.OnBaseLight(1, "other");
+  room.Observe("dev", 1, 2, altFromPrimary, 1e-5, 1e-6, 1.0);
+  EXPECT_EQ(room.Base(2), nullptr) << "another device's light";
+  room.OnBaseLight(1, "dev");
+  room.Observe("dev", 1, 2, altFromPrimary, 1e-5, 1e-6, 2.0);
+  EXPECT_NE(room.Base(2), nullptr);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// Two rooms share base 2, which isn't seen from the second room's side.
+TEST(RoomMap, LightMovesToARoomThatSharesABase) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = WriteRoomsSharingABase();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(path));
+  std::filesystem::remove(path);
+  room.OnBaseSeen(Config(1), {});
+  room.OnBaseSeen(Config(2), {});
+  room.OnBaseLight(1);
+  room.OnBaseLight(2);
+  const std::string first = room.Active()->id;
+  testNow += 1;
+  room.OnBaseSeen(Config(3), {});
+  for (int i = 0; i < 6; ++i) {
+    room.OnBaseLight(3);
+    testNow += 0.5;
+  }
+  EXPECT_NE(room.Active()->id, first);
+  ASSERT_NE(room.Base(3), nullptr);
+  EXPECT_TRUE(room.Base(3)->origin);
   RoomMap::SetClockForTest(nullptr);
 }
 
@@ -2986,6 +4165,26 @@ bool HasEvent(const ReplayResult& r, const std::string& text) {
   return false;
 }
 
+// Replays the capture into path, then stores its second station as the origin of the other stored room instead,
+// with `more` as stations of that room's own. Returns the stored map.
+nlohmann::json StoreSecondStationInTheOtherRoom(const std::string& path, const nlohmann::json& more = nlohmann::json::array()) {
+  std::filesystem::remove(path);
+  Replay(path);
+  auto stored = nlohmann::json::parse(ReadFile(path));
+  auto& rooms = stored["rooms"];
+  EXPECT_EQ(rooms.size(), 2u);
+  EXPECT_EQ(rooms[0]["bases"].size(), 2u);
+  EXPECT_TRUE(rooms[0]["bases"][0]["origin"].get<bool>());
+  auto other = rooms[0]["bases"][1];
+  other["origin"] = true;
+  other["levelSamples"] = 30;
+  rooms[0]["bases"].erase(1);
+  rooms[1]["bases"] = nlohmann::json::array({other});
+  for (const auto& base : more) rooms[1]["bases"].push_back(base);
+  std::ofstream(path) << stored.dump();
+  return stored;
+}
+
 // The capture's two stations stored as two rooms' origins: the second stays the other room's for the whole recording.
 TEST(SessionReplay, AnotherRoomsBaseDoesNotKeepTheRoomSolverBusy) {
 #ifndef LH_TEST_USB
@@ -2993,29 +4192,47 @@ TEST(SessionReplay, AnotherRoomsBaseDoesNotKeepTheRoomSolverBusy) {
 #endif
   if (!std::filesystem::exists(kCapture + "/input.lhraw")) GTEST_SKIP() << "no motion capture";
   const auto path = TempRoomPath("solve-rate");
-  std::filesystem::remove(path);
-  Replay(path);
-  auto stored = nlohmann::json::parse(ReadFile(path));
-  auto& rooms = stored["rooms"];
-  ASSERT_EQ(rooms.size(), 2u);
-  ASSERT_EQ(rooms[0]["bases"].size(), 2u);
-  ASSERT_TRUE(rooms[0]["bases"][0]["origin"].get<bool>());
-  auto other = rooms[0]["bases"][1];
-  other["origin"] = true;
-  other["levelSamples"] = 30;
-  rooms[0]["bases"].erase(1);
-  rooms[1]["bases"] = nlohmann::json::array({other});
-  std::ofstream(path) << stored.dump();
+  const auto rooms = StoreSecondStationInTheOtherRoom(path)["rooms"];
   const auto replay = Replay(path);
   std::filesystem::remove(path);
   ASSERT_EQ(replay.last.roomId, rooms[0]["id"].get<std::string>());
-  const auto theOther = std::ranges::find(replay.last.bases, other["serial"].get<uint32_t>(), &BaseStationState::id);
+  const auto theOther = std::ranges::find(replay.last.bases, rooms[1]["bases"][0]["serial"].get<uint32_t>(), &BaseStationState::id);
   ASSERT_NE(theOther, replay.last.bases.end());
   ASSERT_TRUE(theOther->seen);
   ASSERT_FALSE(theOther->known);
   const auto solves = std::ranges::count_if(replay.events, [](const SessionEvent& e) { return e.text.starts_with("room solve: moved"); });
   EXPECT_GT(solves, 5);
   EXPECT_LT(solves, 60);
+}
+
+// The other room has a station more, so the capture's second station may be a guest in this room, which it lights.
+// One of the capture's two devices sees both stations: placed for the devices, and not stored.
+TEST(SessionReplay, AnotherRoomsBaseLightingThisRoomIsPlacedWhereItIs) {
+#ifndef LH_TEST_USB
+  GTEST_SKIP() << "replay built without USB/capture layer";
+#endif
+  if (!std::filesystem::exists(kCapture + "/input.lhraw")) GTEST_SKIP() << "no motion capture";
+  const auto path = TempRoomPath("guest");
+  const nlohmann::json elsewhere = {{"serial", 0x7E57BA5Eu}, {"pose", {{"position", {3.0, 0.5, 9.0}}, {"orientation", {1.0, 0.0, 0.0, 0.0}}}},
+                                    {"positionVariance", 1e-5}, {"rotationVariance", 1e-6}, {"observations", 100}, {"origin", false}};
+  const auto rooms = StoreSecondStationInTheOtherRoom(path, nlohmann::json::array({elsewhere}))["rooms"];
+  const auto replay = Replay(path);
+  const auto stored = nlohmann::json::parse(ReadFile(path))["rooms"];
+  std::filesystem::remove(path);
+  ASSERT_EQ(replay.last.roomId, rooms[0]["id"].get<std::string>());
+  const auto& was = rooms[1]["bases"][0];
+  const auto serial = was["serial"].get<uint32_t>();
+  const auto theOther = std::ranges::find(replay.last.bases, serial, &BaseStationState::id);
+  ASSERT_NE(theOther, replay.last.bases.end());
+  ASSERT_TRUE(theOther->known);
+  const auto at = was["pose"]["position"].get<std::array<double, 3>>();
+  const auto& now = theOther->worldFromBase.position;
+  EXPECT_LT(std::hypot(now[0] - at[0], now[1] - at[1], now[2] - at[2]), 0.02);
+  ASSERT_EQ(stored.size(), 2u);
+  const auto serialOf = [](const auto& base) { return base["serial"].template get<uint32_t>(); };
+  EXPECT_EQ(std::ranges::find(stored[0]["bases"], serial, serialOf), stored[0]["bases"].end());
+  ASSERT_EQ(stored[1]["bases"].size(), 2u);
+  EXPECT_TRUE(std::ranges::find(stored[1]["bases"], serial, serialOf)->at("origin").template get<bool>());
 }
 
 // Recorded with the tracker and controller lying on the floor: one sensor on each

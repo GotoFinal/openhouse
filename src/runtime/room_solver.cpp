@@ -289,7 +289,8 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
     if (model == in.models.end()) continue;
     KF kf{kp.get(), index >= firstFresh, model->second.get(), {}, {}, false};
     const auto primary = in.known.find(kp->primary);
-    if (primary != in.known.end()) {
+    // Without the primary's light in the keyframe, the pose against it is one carried on.
+    if (primary != in.known.end() && kp->samples.contains(kp->primary)) {
       kf.pose.Set(primary->second * kp->primaryFromDevice);
       kf.worldFromPrimaryR = primary->second.rotation();
       kf.ok = true;
@@ -601,7 +602,7 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
     const auto& seen = kfs[i].k->samples;
     for (const auto& [base, s] : seen) {
       if (!bases.count(base)) continue;
-      if (std::ranges::any_of(seen, [&](const auto& other) { return other.first != base && in.known.contains(other.first); }))
+      if (std::ranges::any_of(seen, [&](const auto& other) { return other.first != base && in.known.contains(other.first) && !in.shared.contains(other.first); }))
         linkedSeconds[base][kfs[i].k->device].insert(static_cast<long long>(std::floor(kfs[i].k->time)));
       auto [range, added] = when[base].try_emplace(kfs[i].k->device, kfs[i].k->time, kfs[i].k->time);
       range->second.first = std::min(range->second.first, kfs[i].k->time);

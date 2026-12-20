@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <ranges>
 
 namespace lh::runtime {
 namespace {
@@ -85,10 +86,13 @@ constexpr double kVisibleFor = 20.0;
 // A base in view sweeps a device 50 times a second; gaps under a second or two are occlusion. Walking into
 // another room, its bases weren't used until the first room's OOTX was kVisibleFor old: 18 s untracked.
 constexpr double kLightVisibleFor = 2.0, kLightChoiceEvery = 0.25;
+// A station of the room's own place, not placed yet, is seen alone for as long as a head stays turned to it.
+constexpr double kAwayFor = 3.0;
 // A base's accelerometer against its pose in a room. Below this it's not better than the stored level: Valve's
 // accelerometers are off by a few degrees (live: 2.6 deg, undone by the devices' own gravity a second later, a
 // 17 cm jump of every device). Gross turns only.
 constexpr double kStaleRad = 8.0 * kRadiansPerDegree;
+constexpr double kGuestTilt = 2.0 * kRadiansPerDegree;
 double (*clockForTest)() = nullptr;
 }  // namespace
 
@@ -119,6 +123,7 @@ bool RoomMap::Load(const std::string& path, std::string* error) {
         base.observations = b.value("observations", 0);
         base.storedObservations = base.observations;
         base.origin = b.value("origin", false);
+        base.guest = b.value("guest", false);
         // (a room saved before levels were averaged: one levelled by the devices counts as settled)
         base.levelSamples = b.value("levelSamples", base.origin && base.rotationVariance < 1e-4 ? kSettledSamples : 0);
         // A base the room solver placed from many keyframes in an earlier session:
@@ -182,7 +187,11 @@ bool RoomMap::Load(const std::string& path, std::string* error) {
         if (b.is_object() && b.contains("serial")) bluetooth[b.at("serial").get<uint32_t>()] = {b.value("name", std::string()), b.value("id", std::string())};
     rooms_ = std::move(rooms);
     bluetooth_ = std::move(bluetooth);
-    for (auto& [serial, c] : configs) configs_[serial] = c;
+    for (auto& [serial, c] : configs) {
+      configs_[serial] = c;
+      const auto& g = c.second.accelDir;
+      if (const Eigen::Vector3d up(g[0], g[1], g[2]); up.norm() > 0.5) savedUp_[serial] = up.normalized();
+    }
     for (auto& [serial, f] : frames) frames_[serial] = std::move(f);
     active_ = -1;
     if (error) error->clear();
@@ -206,10 +215,12 @@ bool RoomMap::Save(const std::string& path, std::string* error) const {
     for (const auto& room : rooms_) {
       json bases = json::array();
       for (const auto& [serial, b] : room.bases) {
+        if (b.provisional) continue;
         json jb = {{"serial", serial}, {"pose", PoseJson(b.worldFromBase)},
                    {"positionVariance", b.positionVariance}, {"rotationVariance", b.rotationVariance},
                    {"observations", b.observations}, {"origin", b.origin}};
         if (b.origin) jb["levelSamples"] = b.levelSamples;
+        if (b.guest) jb["guest"] = true;
         if (b.resetCount) jb["resetCount"] = *b.resetCount;
         bases.push_back(jb);
       }
@@ -376,20 +387,21 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
       (dynamic.sobChannel >= 0 && previousConfig->second.second.sobChannel != dynamic.sobChannel))
     dirty_ = true;
   const bool firstSighting = !seenResetCount_.count(serial);
-  std::optional<Eigen::Vector3d> saved;  // the gravity this base had when the room was saved
   if (firstSighting && previousConfig != configs_.end()) {
     const auto& g = previousConfig->second.second.accelDir;
-    if (Eigen::Vector3d(g[0], g[1], g[2]).norm() > 0.5) {
-      saved = Eigen::Vector3d(g[0], g[1], g[2]).normalized();
-      if (!keptGravity_.count(serial)) keptGravity_[serial] = g;
-    }
+    if (Eigen::Vector3d(g[0], g[1], g[2]).norm() > 0.5 && !keptGravity_.count(serial)) keptGravity_[serial] = g;
   }
+  // The first sighting can be the one recalled from the room map, which carries the saved gravity itself.
+  const auto track = accel_.find(serial);
+  const auto savedUp = savedUp_.find(serial);
+  const bool firstLive = !dynamic.cached && (track == accel_.end() || !track->second.has);
+  const Eigen::Vector3d* saved = firstLive && savedUp != savedUp_.end() ? &savedUp->second : nullptr;
   const int lastChannel = previousConfig != configs_.end() ? previousConfig->second.second.sobChannel : -1;
   configs_[serial] = {config, dynamic};
   if (dynamic.sobChannel < 0) configs_[serial].second.sobChannel = lastChannel;  // seen without one: keep the last
   const int resetCount = dynamic.sysUnlockCount;
   seenResetCount_[serial] = resetCount;
-  CheckAccel(serial, dynamic, saved ? &*saved : nullptr);
+  CheckAccel(serial, dynamic, saved);
 
   const double now = HostNow();
   lastSeen_[serial] = now;
@@ -397,8 +409,10 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
     for (const Room& room : rooms_) {
       const double turned = TurnedDegrees(room, serial);
       if (turned < 0) continue;
+      const RoomBase& base = room.bases.at(serial);
+      if (base.origin ? !Stale(room) : TurnedSinceSaved(base)) continue;
       char text[240];
-      if (room.bases.at(serial).origin)
+      if (base.origin)
         std::snprintf(text, sizeof text, "Room %s is stale: origin %08X turned %.1f deg since it was saved; not using it",
                       room.id.c_str(), serial, turned);
       else
@@ -480,14 +494,43 @@ bool RoomMap::Stale(const Room& room) const {
   if (frozen_) return false;
   const auto origin = std::ranges::find_if(room.bases, [](const auto& entry) { return entry.second.origin; });
   return origin != room.bases.end() && !origin->second.placedThisSession && !Settling(room, origin->second) &&
-         TurnedDegrees(room, origin->first) >= 0;
+         TurnedDegrees(room, origin->first) >= 0 && !(TurnedSinceSaved(origin->second) && Gauge(room));
 }
 
-bool RoomMap::Claims(const Room& room, uint32_t serial) const {
+bool RoomMap::TurnedSinceSaved(const RoomBase& base) const {
+  const auto saved = savedUp_.find(base.serial);
+  if (base.placedThisSession || saved == savedUp_.end() || !turnedSinceSaved_.contains(base.serial)) return false;
+  const Eigen::Vector3d upWorld = base.worldFromBase.rotation() * saved->second;
+  return std::acos(std::clamp(upWorld.y(), -1.0, 1.0)) <= kStaleRad;
+}
+
+void RoomMap::RelearnTurned() {
+  Room* room = ActiveRoom();
+  if (!room || frozen_) return;
+  for (const auto& [serial, degrees] : turnedSinceSaved_) {
+    const auto base = room->bases.find(serial);
+    if (base == room->bases.end() || !TurnedSinceSaved(base->second)) continue;
+    char why[80];
+    std::snprintf(why, sizeof why, "turned %.1f deg since the room was saved", degrees);
+    Bump(serial, why, true);
+  }
+}
+
+bool RoomMap::Places(const Room& room, uint32_t serial) const {
   const auto found = room.bases.find(serial);
   if (found == room.bases.end()) return false;
   if (frozen_ || found->second.placedThisSession || Settling(room, found->second)) return true;
-  return !Stale(room) && TurnedDegrees(room, serial) < 0;
+  return !Stale(room) && (TurnedDegrees(room, serial) < 0 || TurnedSinceSaved(found->second));
+}
+
+bool RoomMap::Owns(const Room& room, uint32_t serial) const {
+  return Places(room, serial) && !room.bases.at(serial).guest;
+}
+
+bool RoomMap::Claims(const Room& room, uint32_t serial) const {
+  if (!Places(room, serial)) return false;
+  const auto owner = [&](const Room& other) { return &other != &room && Owns(other, serial); };
+  return !room.bases.at(serial).guest || std::ranges::none_of(rooms_, owner);
 }
 
 // Through a doorway a device sees the next room's stations with this room's. Placed here from those views, they
@@ -495,7 +538,46 @@ bool RoomMap::Claims(const Room& room, uint32_t serial) const {
 // their accelerometers and their own room was never used again).
 bool RoomMap::ClaimedElsewhere(uint32_t serial) const {
   const Room* active = Active();
-  return std::ranges::any_of(rooms_, [&](const Room& room) { return &room != active && Claims(room, serial); });
+  return std::ranges::any_of(rooms_, [&](const Room& room) { return &room != active && !SamePlace(room) && Claims(room, serial); });
+}
+
+bool RoomMap::DropProvisional(uint32_t serial) {
+  Room* room = ActiveRoom();
+  if (!room) return false;
+  const auto base = room->bases.find(serial);
+  if (base == room->bases.end() || !base->second.provisional) return false;
+  room->bases.erase(base);
+  provisionalDroppedAt_[serial] = HostNow();
+  Log("Base " + Hex(serial) + " has no place in room " + room->id + " again: light contradicts the one a device's views gave it");
+  ++revision_;
+  Changed();
+  return true;
+}
+
+bool RoomMap::OfTwoRooms(uint32_t one, uint32_t other) const {
+  const Room* active = Active();
+  if (!active || Claims(*active, one) == Claims(*active, other)) return false;
+  return ClaimedElsewhere(Claims(*active, one) ? other : one);
+}
+
+// A room learned again switched back to its older copy at the first sweep of a station it hadn't placed yet, and
+// with the older copy claiming that station, never placed it.
+bool RoomMap::SamePlace(const Room& other) const {
+  const Room* active = Active();
+  return active && SamePlace(*active, other);
+}
+
+bool RoomMap::SamePlace(const Room& room, const Room& other) const {
+  if (&other == &room) return false;
+  auto claimed = room.bases | std::views::keys | std::views::filter([&](uint32_t serial) { return Claims(room, serial); });
+  return !claimed.empty() && std::ranges::all_of(claimed, [&](uint32_t serial) { return Claims(other, serial); });
+}
+
+bool RoomMap::LitNow(const std::string& device, uint32_t serial) const {
+  const auto light = deviceLight_.find(device);
+  if (light == deviceLight_.end()) return false;
+  const auto at = light->second.lastLight.find(serial);
+  return at != light->second.lastLight.end() && HostNow() - at->second < kLitNowFor;
 }
 
 // Visible: its light came in the last kLightVisibleFor seconds or, for a base no device has
@@ -522,7 +604,7 @@ int RoomMap::Votes(const Room& room, const Room* against, double now) const {
     if (!entry.second.inUse) return false;
     const auto litOnlyIn = [&](const Room& in, const Room* notIn) {
       return std::ranges::count_if(entry.second.lastLight, [&](const auto& light) {
-        return now - light.second < kLightVisibleFor && Claims(in, light.first) && !(notIn && Claims(*notIn, light.first));
+        return now - light.second < kLightVisibleFor && Places(in, light.first) && !(notIn && Places(*notIn, light.first));
       });
     };
     const auto lit = litOnlyIn(room, against);
@@ -534,7 +616,7 @@ bool RoomMap::Present(const Room& room, double now) const {
   return Voting(now) ? Votes(room, nullptr, now) > 0 : VisibleIn(room, now) > 0;
 }
 
-bool RoomMap::SwitchRoomFor(uint32_t serial, double now) {
+bool RoomMap::SwitchRoomFor(uint32_t serial, double now, bool away) {
   const Room* active = Active();
   if (active && Claims(*active, serial)) return false;
   const bool voting = Voting(now);
@@ -542,7 +624,7 @@ bool RoomMap::SwitchRoomFor(uint32_t serial, double now) {
   int best = -1, bestScore = 0;
   for (size_t i = 0; i < rooms_.size(); ++i) {
     const Room& room = rooms_[i];
-    if (&room == active || !Claims(room, serial)) continue;
+    if (&room == active || !Claims(room, serial) || (!away && SamePlace(room))) continue;
     int score;
     if (!voting) {
       score = VisibleIn(room, now);
@@ -560,6 +642,7 @@ bool RoomMap::SwitchRoomFor(uint32_t serial, double now) {
   ResetLevel();
   Log("Using room " + rooms_[size_t(best)].id + " (base " + Hex(serial) + ")");
   ++revision_;
+  RelearnTurned();
   return true;
 }
 
@@ -570,10 +653,42 @@ void RoomMap::ChooseRoomFor(uint32_t serial, double now) {
     // A tracker left in the other room started a third room with that room's OOTX, while the devices in use saw
     // only stations no room claims.
     if (Claims(*room, serial) || ClaimedElsewhere(serial) || Present(*room, now)) return;
-    // An empty room (new, or reset) learns the stations seen next; a station new to every room joins the active one.
-    if (room->bases.empty() || (!known && !Stale(*room))) return;
+    // A stored room of this place and the next has the next room's stations and this one's alike.
+    if (Voting(now) && SwitchRoomFor(serial, now, true)) return;
+    // A station that only rooms sharing a station with this one have is of this place, and is learned here: seen
+    // alone before it was placed, it started a room of its own, and the two rooms kept each other's station out.
+    const auto own = [](const Room& of, uint32_t station) {
+      const auto found = of.bases.find(station);
+      return found != of.bases.end() && !found->second.guest;
+    };
+    const bool joins = !room->bases.contains(serial) && std::ranges::all_of(rooms_, [&](const Room& other) {
+      return !other.bases.contains(serial) ||
+             std::ranges::any_of(room->bases | std::views::keys, [&](uint32_t station) { return own(*room, station) && own(other, station); });
+    });
+    // An empty room (new, or reset) learns the stations seen next.
+    if (room->bases.empty()) return;
+    // It may still be of the next room, which no device need ever see together with this one.
+    if (joins && !Stale(*room) && !Away(*room, serial, now)) return;
   }
   CreateRoom(known ? "no stored room has base " + Hex(serial) + " where it is now" : "no stored room contains base " + Hex(serial));
+}
+
+bool RoomMap::Away(const Room& room, uint32_t serial, double now) {
+  auto lights = deviceLight_ | std::views::values | std::views::filter(&DeviceLight::inUse) |
+                std::views::transform(&DeviceLight::lastLight) | std::views::join;
+  const bool lit = std::ranges::any_of(lights, [&](const auto& light) { return light.first == serial && now - light.second < kLightVisibleFor; });
+  if (!lit) {
+    awaySince_.erase(serial);
+    return false;
+  }
+  const auto [entry, started] = awaySince_.try_emplace(serial, now);
+  double& since = entry->second;
+  const bool back = std::ranges::any_of(lights, [&](const auto& light) { return light.second >= since && Places(room, light.first); });
+  if (started || back) {
+    since = now;
+    return false;
+  }
+  return now - since >= kAwayFor;
 }
 
 void RoomMap::CreateRoom(const std::string& why) {
@@ -600,6 +715,7 @@ void RoomMap::ResetLevel() {
   levelled_ = false;
   solvedTarget_.clear();
   originRelearn_ = false;
+  awaySince_.clear();
   ++bumps_;  // a solve under way was made in the previous room
 }
 
@@ -630,7 +746,7 @@ void RoomMap::SetConflictedBases(std::set<uint32_t> bases) {
 
 const RoomBase* RoomMap::Base(uint32_t serial) const {
   const Room* room = Active();
-  if (!room || Conflicted(serial) || !Claims(*room, serial)) return nullptr;
+  if (!room || Conflicted(serial) || !Places(*room, serial)) return nullptr;
   return &room->bases.at(serial);
 }
 
@@ -638,7 +754,7 @@ std::vector<RoomBase> RoomMap::Bases() const {
   std::vector<RoomBase> out;
   if (const Room* room = Active())
     for (const auto& [serial, base] : room->bases)
-      if (!Conflicted(serial) && Claims(*room, serial)) out.push_back(base);
+      if (!Conflicted(serial) && Places(*room, serial)) out.push_back(base);
   return out;
 }
 
@@ -649,7 +765,7 @@ bool RoomMap::Empty() const {
 
 bool RoomMap::EstablishOrigin(uint32_t serial, const std::array<double, 2>& tilt, double tiltVariance) {
   Room* room = ActiveRoom();
-  if (!room || !room->bases.empty() || Conflicted(serial)) return false;
+  if (!room || !room->bases.empty() || Conflicted(serial) || ClaimedElsewhere(serial)) return false;
   // On 1.0, the C/slave station is timed off the B/master; the master is the steadier reference and
   // the better origin. A far, weakly-seen slave as origin gave each device a different idea of where it
   // is (596976F2 2026-12-06: calibrated 20 deg apart by two devices, the room hung off it and devices
@@ -699,6 +815,16 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
   auto a = room->bases.find(alt);
   const bool havePrimary = Claims(*room, primary), haveAlt = Claims(*room, alt);
   if (!havePrimary && !haveAlt) return;
+  // A pose carried on since one of them last lit the device says where the device was, not where it is.
+  if (!(LitNow(device, primary) && LitNow(device, alt))) return;
+  const bool guest = havePrimary != haveAlt && Places(*room, havePrimary ? alt : primary);
+  if (havePrimary != haveAlt) {
+    const RoomBase& here = havePrimary ? p->second : a->second;
+    const uint32_t there = havePrimary ? alt : primary;
+    const Eigen::Isometry3d measured = here.worldFromBase * (havePrimary ? altFromPrimary.inverse() : altFromPrimary);
+    const double pv = here.positionVariance + positionVariance, rv = here.rotationVariance + rotationVariance;
+    if (JoinRoomOf(device, here.serial, there, measured, pv, rv)) return;
+  }
   auto addBase = [&](uint32_t serial, const Eigen::Isometry3d& pose, double pv, double rv, uint32_t from) {
     // One the room has but doesn't claim is the solver's to place again, from more than one view.
     if (room->bases.contains(serial) || ClaimedElsewhere(serial)) return;
@@ -718,21 +844,21 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
     Log(text);
     Changed();
   };
-  if (havePrimary && !haveAlt) {
+  if (havePrimary && !haveAlt && !guest) {
     addBase(alt, p->second.worldFromBase * altFromPrimary.inverse(), p->second.positionVariance + positionVariance,
             p->second.rotationVariance + rotationVariance, primary);
     return;
   }
-  if (!havePrimary && haveAlt) {
+  if (!havePrimary && haveAlt && !guest) {
     addBase(primary, a->second.worldFromBase * altFromPrimary, a->second.positionVariance + positionVariance,
             a->second.rotationVariance + rotationVariance, alt);
     return;
   }
-  // Both located: refine the one that is not the origin and is less certain.
+  // Both located: refine the one that is not the origin and is less certain; a guest, and nothing by it.
   RoomBase* target;
   Eigen::Isometry3d measured;
   double mpv, mrv;
-  const bool updateAlt = !a->second.origin && (p->second.origin || a->second.positionVariance >= p->second.positionVariance);
+  const bool updateAlt = guest ? !haveAlt : !a->second.origin && (p->second.origin || a->second.positionVariance >= p->second.positionVariance);
   if (updateAlt) {
     target = &a->second;
     measured = p->second.worldFromBase * altFromPrimary.inverse();
@@ -785,6 +911,148 @@ void RoomMap::Observe(const std::string& device, uint32_t primary, uint32_t alt,
   Changed();
 }
 
+const RoomMap::JoinView* RoomMap::Agreed(const std::deque<JoinView>& views, size_t count, double within, Eigen::Isometry3d JoinView::*kind,
+                                         const Room& moved) const {
+  if (views.size() < count) return nullptr;
+  const auto last = std::ranges::subrange(views.end() - std::ptrdiff_t(count), views.end());
+  const auto apartFromOthers = [&](const JoinView& view) {
+    return std::ranges::max(last | std::views::transform([&](const JoinView& another) {
+      return std::ranges::max(moved.bases | std::views::values | std::views::transform([&](const RoomBase& base) {
+        return (view.*kind * base.worldFromBase.translation() - another.*kind * base.worldFromBase.translation()).norm();
+      }));
+    }));
+  };
+  const auto nearest = std::ranges::min_element(last, {}, apartFromOthers);
+  return apartFromOthers(*nearest) > within ? nullptr : &*nearest;
+}
+
+std::optional<Eigen::Isometry3d> RoomMap::SeenAsOnePlace(const Room& older, const Room& newer, const JoinViews& views) const {
+  std::map<std::pair<uint32_t, uint32_t>, JoinView> seen;
+  for (const auto& [stations, of] : views) {
+    const auto [ofOlder, ofNewer] = stations;
+    if (!Owns(older, ofOlder) || Owns(newer, ofOlder) || !Owns(newer, ofNewer) || Owns(older, ofNewer)) continue;
+    if (const JoinView* view = Agreed(of, kJoinViews, kJoinWithin, &JoinView::asSeen, newer)) seen.emplace(stations, *view);
+  }
+  for (auto one = seen.begin(); one != seen.end(); ++one) {
+    for (auto two = std::next(one); two != seen.end(); ++two) {
+      if (one->first.first == two->first.first || one->first.second == two->first.second) continue;
+      const auto across = seen.find({one->first.first, two->first.second}), back = seen.find({two->first.first, one->first.second});
+      if (across == seen.end() || back == seen.end()) continue;
+      const std::deque<JoinView> four{one->second, two->second, across->second, back->second};
+      if (const JoinView* view = Agreed(four, four.size(), kJoinWithin, &JoinView::asSeen, newer)) return view->asSeen;
+    }
+  }
+  return std::nullopt;
+}
+
+bool RoomMap::JoinRoomOf(const std::string& device, uint32_t here, uint32_t serial, const Eigen::Isometry3d& worldFromBase, double positionVariance,
+                         double rotationVariance) {
+  const auto active = rooms_.begin() + active_;
+  const auto other = std::ranges::find_if(rooms_, [&](const Room& room) { return &room != &*active && !SamePlace(room) && Claims(room, serial); });
+  if (other == rooms_.end()) return false;
+  const auto older = std::min(active, other), newer = std::max(active, other);
+  // Each room keeps the level its own devices gave it: a view through a doorway turns and shifts the other room.
+  const Eigen::Isometry3d& there = other->bases.at(serial).worldFromBase;
+  const Eigen::Vector3d x = worldFromBase.rotation() * there.rotation().transpose() * Eigen::Vector3d::UnitX();
+  const Eigen::AngleAxisd turn(std::atan2(-x.z(), x.x()), Eigen::Vector3d::UnitY());
+  const JoinView activeFromOther{Eigen::Translation3d(worldFromBase.translation() - turn * there.translation()) * turn, worldFromBase * there.inverse(), device};
+  JoinViews& roomViews = joinViews_[{older->id, newer->id}];
+  std::deque<JoinView>& views = roomViews[active == older ? std::pair(here, serial) : std::pair(serial, here)];
+  views.push_back(active == older ? activeFromOther : JoinView{activeFromOther.level.inverse(), activeFromOther.asSeen.inverse(), device});
+  if (views.size() > kJoinViewsOfOne) views.pop_front();
+  auto into = older, from = newer;
+  // The newer room goes into the older one, unless more estimates gave the newer one its level: an older room
+  // only a tracker lying in it had levelled (5.6 deg off) took in the room the worn devices had, and the room
+  // solver then turned that room's stations to the tilted one.
+  const auto levelSamples = [](const Room& room) {
+    const auto origin = std::ranges::find_if(room.bases, [](const auto& entry) { return entry.second.origin; });
+    return origin == room.bases.end() ? 0 : origin->second.levelSamples;
+  };
+  if (into->source == "lh" && levelSamples(*into) < std::min(levelSamples(*from), kSettledSamples)) std::swap(into, from);
+  const auto claimed = [&](const Room& room) {
+    return std::ranges::count_if(room.bases | std::views::keys, [&](uint32_t station) { return Claims(room, station); });
+  };
+  if (claimed(*from) > 1 && claimed(*into) == 1 && into->source == "lh") std::swap(into, from);
+  const auto asJoin = [&](const Eigen::Isometry3d& olderFromNewer) { return into == older ? olderFromNewer : olderFromNewer.inverse(); };
+  std::optional<Eigen::Isometry3d> intoFromFrom;
+  const bool several = claimed(*from) > 1;
+  if (several && from->source == "lh") {
+    if (const auto onePlace = SeenAsOnePlace(*older, *newer, roomViews)) intoFromFrom = asJoin(*onePlace);
+  }
+  if (!intoFromFrom) {
+    const auto last = views | std::views::drop(views.size() - std::min(views.size(), kJoinViews));
+    const bool ofOne = std::ranges::all_of(last, [&](const JoinView& one) { return one.device == device; });
+    const bool asGuest = from->source != "lh" || several;
+    const JoinView* view = ofOne && !asGuest ? Agreed(views, kJoinViewsOfOne, kJoinWithin / 2, &JoinView::level, *newer)
+                                             : Agreed(views, kJoinViews, kJoinWithin, &JoinView::level, *newer);
+    if (!view) return false;
+    if (asGuest) {
+      // The views turn and shift the station between two levels: it is placed as far off this room's as either
+      // still is from its own.
+      const bool levelled = levelSamples(*active) >= kSettledSamples && levelSamples(*other) >= kSettledSamples;
+      const bool forNow = ofOne || !levelled;
+      const auto has = active->bases.find(serial);
+      if (has != active->bases.end() && (forNow || !has->second.provisional)) return false;
+      const auto dropped = provisionalDroppedAt_.find(serial);
+      if (forNow && dropped != provisionalDroppedAt_.end() && HostNow() - dropped->second < kProvisionalAgainAfter) return false;
+      const Eigen::Isometry3d otherFromActive = active == older ? view->level.inverse() : view->level;
+      const auto share = [&](Room& in, const Room& of, uint32_t station, const Eigen::Isometry3d& inFromOf) {
+        const auto placed = in.bases.find(station);
+        if ((placed != in.bases.end() && !placed->second.provisional) || !MayBeGuest(in, station)) return false;
+        const RoomBase& theirs = of.bases.at(station);
+        AddGuest(in, station, inFromOf * theirs.worldFromBase, theirs.positionVariance + positionVariance, theirs.rotationVariance + rotationVariance, 1,
+                 ofOne ? "one device's views of both rooms" : levelled ? "views of both rooms" : "views of both rooms, one still being levelled");
+        in.bases.at(station).provisional = forNow;
+        return true;
+      };
+      if (!forNow) share(*other, *active, here, otherFromActive);
+      return share(*active, *other, serial, otherFromActive.inverse());
+    }
+    intoFromFrom = asJoin(view->level);
+  }
+  int joined = 0;
+  for (const auto& [station, placed] : from->bases) {
+    if (!Claims(*from, station)) continue;
+    const auto guest = into->bases.find(station);
+    if (guest != into->bases.end() && (guest->second.solved || !several)) {
+      guest->second.guest = false;
+      continue;
+    }
+    RoomBase base;
+    base.serial = station;
+    base.worldFromBase = *intoFromFrom * placed.worldFromBase;
+    base.positionVariance = placed.positionVariance + positionVariance;
+    base.rotationVariance = placed.rotationVariance + rotationVariance;
+    base.observations = 1;
+    base.resetCount = placed.resetCount;
+    base.placedThisSession = true;
+    if (guest != into->bases.end()) base.epoch = guest->second.epoch + 1;
+    into->bases[station] = base;
+    keptGravity_.erase(station);
+    if (into == active) solvedTarget_.erase(station);
+    ++joined;
+  }
+  const Eigen::Vector3d shift = intoFromFrom->translation();
+  const Eigen::Vector3d ahead = intoFromFrom->rotation() * Eigen::Vector3d::UnitX();
+  char text[280];
+  std::snprintf(text, sizeof text, "Joined room %s into room %s: %d base station(s), turned %.1f deg and moved %.2f %.2f %.2f m, from %s", from->id.c_str(),
+                into->id.c_str(), joined, std::atan2(-ahead.z(), ahead.x()) * kDegreesPerRadian, shift.x(), shift.y(), shift.z(),
+                several ? "views of two stations of each with both of the other's" : "views of both rooms");
+  const bool switched = from == active;
+  const auto kept = (into - rooms_.begin()) - (from < into ? 1 : 0);
+  rooms_.erase(from);
+  joinViews_.clear();
+  active_ = int(kept);
+  if (switched) {
+    ResetLevel();
+    RelearnTurned();
+  }
+  Log(text);
+  ++revision_;
+  Changed();
+  return true;
+}
+
 bool RoomMap::Stuck(uint32_t serial) {
   const double now = clock_;
   // A device's filter calling a base off (Observe) loosens it at once; the room solver takes it from there.
@@ -829,9 +1097,50 @@ bool RoomMap::FarOff(uint32_t serial, const Eigen::Isometry3d& pose, double pv, 
   return dp > std::max(kMoveFloor, kMoveSigmas * sigma) || dr > std::max(kMoveRotFloor, kMoveSigmas * rsigma);
 }
 
+bool RoomMap::LevelWithItsAccelerometer(uint32_t serial, const Eigen::Isometry3d& worldFromBase) const {
+  const auto off = TiltOffAccelerometer(serial, worldFromBase);
+  return off && *off < kGuestTilt;
+}
+
+void RoomMap::AddGuest(Room& room, uint32_t serial, const Eigen::Isometry3d& worldFromBase, double positionVariance, double rotationVariance,
+                       int keyframes, const std::string& from) {
+  RoomBase base;
+  base.serial = serial;
+  base.worldFromBase = worldFromBase;
+  base.positionVariance = positionVariance;
+  base.rotationVariance = rotationVariance;
+  base.observations = keyframes;
+  if (seenResetCount_.count(serial)) base.resetCount = seenResetCount_[serial];
+  base.placedThisSession = true;
+  base.guest = true;
+  if (const auto turned = room.bases.find(serial); turned != room.bases.end()) base.epoch = turned->second.epoch + 1;
+  room.bases[serial] = base;
+  if (&room == Active()) {
+    solvedTarget_.erase(serial);
+    keptGravity_.erase(serial);
+  }
+  char text[240];
+  std::snprintf(text, sizeof text, "Placed base %08X in room %s too, from %s (%.2fm from origin): it lights this room and the one that has it",
+                serial, room.id.c_str(), from.c_str(), worldFromBase.translation().norm());
+  Log(text);
+  ++revision_;
+  dirty_ = true;
+  if (&room == Active()) room.updated = Now();
+}
+
+bool RoomMap::MayBeGuest(const Room& room, uint32_t serial) const {
+  const auto claimsAnother = [&](const Room& owner) {
+    return std::ranges::any_of(owner.bases | std::views::keys,
+                               [&](uint32_t other) { return other != serial && Claims(owner, other) && !Places(room, other); });
+  };
+  auto claiming = rooms_ | std::views::filter([&](const Room& owner) { return &owner != &room && !SamePlace(room, owner) && Claims(owner, serial); });
+  return !claiming.empty() && std::ranges::all_of(claiming, claimsAnother);
+}
+
 // Every decoded OOTX frame carries the base's gravity direction (lhbs refreshes it in
 // the frame; stock only at power-up). Turned by more than kBumpRad, twice running (two
-// frames, or two devices decoding one): knocked.
+// frames, or two devices decoding one): knocked. Against the gravity saved with the room map
+// (kBumpSavedRad) the first live frame is enough: the saved reading is a settled one.
 void RoomMap::CheckAccel(uint32_t serial, const BaseDynamicState& dynamic, const Eigen::Vector3d* saved) {
   const Eigen::Vector3d up(dynamic.accelDir[0], dynamic.accelDir[1], dynamic.accelDir[2]);
   if (dynamic.cached || up.norm() < 0.5) return;  // a recalled frame: an earlier session's gravity
@@ -839,8 +1148,6 @@ void RoomMap::CheckAccel(uint32_t serial, const BaseDynamicState& dynamic, const
   const Eigen::Vector3d u = up.normalized();
   auto deg = [](double rad) { return rad * kDegreesPerRadian; };
   if (!a.has) {
-    // Against the saved gravity first: a base moved while nothing ran is bumped on its
-    // first live frames (twice running, as any bump).
     a.ref = saved ? *saved : u;
     a.has = true;
     a.fromSaved = saved != nullptr;
@@ -871,11 +1178,19 @@ void RoomMap::CheckAccel(uint32_t serial, const BaseDynamicState& dynamic, const
     a.ref = (0.9 * a.ref + 0.1 * u).normalized();  // follows a slow (thermal) drift
     return;
   }
-  if (++a.strikes < 2) return;
+  const bool sinceSaved = a.fromSaved;
+  if (!sinceSaved && ++a.strikes < 2) return;
   a.ref = u;
   a.fromSaved = false;
   a.strikes = 0;
   char text[160];
+  if (sinceSaved) {
+    turnedSinceSaved_[serial] = deg(angle);
+    std::snprintf(text, sizeof text, "Base %08X turned %.1f deg since the room map was saved", serial, deg(angle));
+    Log(text);
+    RelearnTurned();
+    return;
+  }
   std::snprintf(text, sizeof text, "its accelerometer turned %.1f deg", deg(angle));
   Bump(serial, text);
 }
@@ -891,12 +1206,12 @@ void RoomMap::Refine(uint32_t serial, const std::string& why) {
   Log(text);
 }
 
-void RoomMap::Bump(uint32_t serial, const std::string& why) {
+void RoomMap::Bump(uint32_t serial, const std::string& why, bool keyframesHold) {
   Room* room = ActiveRoom();
   if (!room || frozen_) return;
   auto found = room->bases.find(serial);
   if (found == room->bases.end()) return;
-  ++bumps_;  // a solve already running was made from keyframes before this
+  if (!keyframesHold) ++bumps_;  // a solve already running was made from keyframes before this
   RoomBase& b = found->second;
   if (b.origin) {
     if (!OriginGauge()) { Log("Origin base " + Hex(serial) + " knocked (" + why + "), but no other placed base to relearn it against"); return; }
@@ -920,17 +1235,20 @@ void RoomMap::Bump(uint32_t serial, const std::string& why) {
     std::snprintf(text, sizeof text, "Base %08X knocked (%s): relearning its pose", serial, why.c_str());
     Log(text);
   }
-  relearned_.push_back(serial);  // keyframes from before the knock are stale
+  if (!keyframesHold) relearned_.push_back(serial);  // keyframes from before the knock are stale
   Changed();
 }
 
 uint32_t RoomMap::OriginGauge() const {
   const Room* room = Active();
-  if (!room) return 0;
+  return room ? Gauge(*room) : 0;
+}
+
+uint32_t RoomMap::Gauge(const Room& room) const {
   uint32_t best = 0;
   double bestVariance = 1e300;
-  for (const auto& [serial, b] : room->bases)
-    if (!b.origin && b.solved && !b.relearn && b.positionVariance < bestVariance) { best = serial; bestVariance = b.positionVariance; }
+  for (const auto& [serial, b] : room.bases)
+    if (!b.origin && !b.guest && b.solved && !b.relearn && !TurnedSinceSaved(b) && b.positionVariance < bestVariance) { best = serial; bestVariance = b.positionVariance; }
   return best;
 }
 
@@ -981,14 +1299,34 @@ void RoomMap::ApplySolved(uint32_t serial, const Eigen::Isometry3d& pose, double
   if (found != room->bases.end() && !found->second.origin && (found->second.relearn || found->second.positionVariance >= 0.01) &&
       keyframes < kMinLocateKeyframes)
     return;
+  const bool provisional = found != room->bases.end() && found->second.provisional;
+  const bool placed = found != room->bases.end() && Places(*room, serial) && !provisional;
+  // Seen with none but stations another room claims too, it would be chained in from that room.
+  if (!placed && linkedDevices == 0 &&
+      std::ranges::any_of(room->bases | std::views::keys, [&](uint32_t other) { return Places(*room, other) && ClaimedElsewhere(other); }))
+    return;
   // A station another room has joins this one too once seen with this room's stations for a minute, from more than
   // one device: one that sees into both rooms. Walking through the doorway a few times isn't that (live: the next
-  // room's three stations joined from 196 keyframes, 0.7 deg and 10-30 cm off).
+  // room's three stations joined from 196 keyframes, 0.7 deg and 10-30 cm off). Until then it is a guest here, after
+  // a few seconds of that: with no place for it, a device it alone lit had none either (live: a headset, 27 s).
   constexpr int kSharedSeconds = 60;
-  if ((found == room->bases.end() || !Claims(*room, serial)) && ClaimedElsewhere(serial) &&
-      (linkedDevices < 2 || linkedSeconds < kSharedSeconds))
+  const bool together = linkedDevices >= 2 && linkedSeconds >= kSharedSeconds;
+  if (!placed && (!together || provisional) && ClaimedElsewhere(serial)) {
+    constexpr double kGuestVariance = 3 * 0.025 * 0.025;
+    if (keyframes < kGuestKeyframes || linkedDevices < 2 || linkedSeconds < kGuestSeconds || pv >= kGuestVariance ||
+        !LevelWithItsAccelerometer(serial, pose) || !MayBeGuest(*room, serial))
+      return;
+    AddGuest(*room, serial, pose, std::max(pv, kFloorVariance), std::max(rv, 1e-9), keyframes,
+             std::to_string(keyframes) + " keyframes of " + std::to_string(linkedDevices) + " devices");
+    room->bases.at(serial).solved = true;
     return;
-  if (found != room->bases.end() && !Claims(*room, serial)) {
+  }
+  if (placed && together && found->second.guest) {
+    found->second.guest = false;
+    Log("Base " + Hex(serial) + " is one of room " + room->id + "'s own too: seen with its stations for a minute");
+    Changed();
+  }
+  if (found != room->bases.end() && !placed) {
     if (keyframes < kMinLocateKeyframes) return;
     RoomBase& b = found->second;
     std::snprintf(text, sizeof text, "Base %08X, turned in room %s, re-placed by the room solver: %.2f deg (%d keyframes, rms %.0f urad)", serial,
@@ -1331,11 +1669,14 @@ void RoomMap::ForgetAll() {
   deviceLight_.clear();
   lightChoiceAt_.clear();
   lastObservation_.clear();
+  joinViews_.clear();
   relearned_.clear();
   ResetLevel();
   advanceTime_ = std::numeric_limits<double>::quiet_NaN();
   accel_.clear();
   keptGravity_.clear();
+  savedUp_.clear();
+  turnedSinceSaved_.clear();
   ++originEpoch_;
   Log("Room map forgotten; learning a new room");
   ++revision_;

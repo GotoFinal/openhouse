@@ -167,6 +167,9 @@ class DeviceTracker {
  private:
   friend struct DeviceTrackerTestAccess;  // deterministic health/recovery fault injection
   void ResetFilter();
+  // Restarts the filter on base `to`, from the pose it has now carried there by toFromPrimary (and that relation's
+  // variances), with the calibration it has or last carried. False when it starts from nothing instead.
+  bool HandOver(uint32_t to, const std::optional<Eigen::Isometry3d>& toFromPrimary, double positionVariance, double rotationVariance);
   void HandleFrame(const OpticalFrame& frame);
   void OnAcquired();
   void SyncRoom();
@@ -241,8 +244,11 @@ class DeviceTracker {
   std::optional<double> preferLocatedSince_;
   std::optional<double> unplacedPrimarySince_;
   double unplacedResetAt_ = -1e300;
-  // Reacquiring on a placed base can fail (too weakly lit after all): not again at once, over and over.
+  // Reacquiring on a placed base can fail (too weakly lit after all): not again at once, and each time after twice
+  // as long. Back on the unplaced base every 3 s, the filter never holds an alternate base long enough to learn it.
   static constexpr double kUnplacedRetryAfter = 3.0;
+  static constexpr double kUnplacedRetryMax = 48.0;
+  double unplacedRetryAfter_ = kUnplacedRetryAfter;
   std::map<uint32_t, std::deque<double>> recentLit_;  // sync times of frames with 4+ sensors, 0.5 s
   // A room still learning the base is given a moment; a room switched under the device doesn't learn it.
   static constexpr double kUnplacedPrimaryFor = 1.0;
@@ -297,6 +303,12 @@ class DeviceTracker {
   double reacquireBlockedUntil_ = -1e300;  // Now() before which another is not even queued
   int reacquireBurst_ = 0;                 // reacquires since the tracker last settled
   std::map<uint32_t, std::deque<std::pair<double, int>>> recentUsed_;  // (sync time, sensors) of used frames, 0.5 s
+  // When the filter last took well-lit frames of both within kTogether of each other: their relation is a
+  // measurement then. Of an alternate base found while the primary was dark it is what the pose had drifted by,
+  // however sure the filter is of it.
+  std::map<std::pair<uint32_t, uint32_t>, double> usedTogether_;
+  static constexpr double kTogether = 0.1;
+  bool UsedTogether(uint32_t one, uint32_t other, double within) const;
   // Evidence for suppressing an alternate-base reset belongs to this filter and room placement.
   // Keep it separate from recentUsed_, whose coverage/handover history survives resets.
   // Each supporting base must supply repeated >= 3-row updates from both axes within 0.5 s.
