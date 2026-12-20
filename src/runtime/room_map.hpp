@@ -270,10 +270,14 @@ class RoomMap {
   bool Claims(const Room& room, uint32_t serial) const;
   // Claims every station the active room claims: the same place, stored another time (imported from SteamVR, or
   // learned before). Switched to only by devices in use that have lost the active room's light, and its claims
-  // keep nothing out of the active room.
+  // keep nothing out of the active room. Also a Superseded room, whichever room is active.
   bool SamePlace(const Room& other) const;
   // The same of any room in place of the active one.
   bool SamePlace(const Room& room, const Room& other) const;
+  // Imported from SteamVR, and a room learned here claims one of its stations: never switched to, the rooms
+  // learned here are used instead, for its other stations too. A universe of two rooms has one level, and
+  // levelled in one of them it tilts the other.
+  bool Superseded(const Room& imported) const;
   int VisibleIn(const Room& room, double now) const;
   // A device in use has light from some base: the room goes by such devices' votes, not by VisibleIn.
   bool Voting(double now) const;

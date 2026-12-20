@@ -3819,15 +3819,23 @@ TEST(RoomMap, AStationSeenAloneGetsAPlaceWhateverIsStored) {
       const auto placed = [&](uint32_t base) {
         return room.Base(base) || room.EstablishOrigin(base, TiltFromUp(stored.turnedSince.contains(base) ? kMounted : kUpright), 1e-6);
       };
+      const auto learned = [&](uint32_t base) {
+        return std::ranges::any_of(stored.learned, [&](const auto& bases) { return std::ranges::find(bases, base) != bases.end(); });
+      };
+      const bool superseded = stored.turnedSince.empty() && !stored.universes.empty() &&
+                              std::ranges::all_of(stored.universes, [&](const auto& bases) { return std::ranges::any_of(bases, learned); });
+      const auto usesItsOwnRoom = [&] { return !superseded || room.Active()->source == "lh"; };
 
       for (uint32_t base : {1u, 2u}) ootx(base);
       lightFor({1, 2}, 1);
       ASSERT_TRUE(placed(1));
+      EXPECT_TRUE(usesItsOwnRoom());
       const size_t emptyRooms = RoomCount(room, true);
 
       ootx(3);
       lightFor({3}, 6);
       EXPECT_TRUE(placed(3));
+      EXPECT_TRUE(usesItsOwnRoom());
       const std::string next = room.Active()->id;
       lightFor({3}, 2);
       EXPECT_EQ(room.Active()->id, next);
@@ -3835,8 +3843,10 @@ TEST(RoomMap, AStationSeenAloneGetsAPlaceWhateverIsStored) {
 
       lightFor({1, 2}, 6);
       EXPECT_TRUE(placed(1));
+      EXPECT_TRUE(usesItsOwnRoom());
       lightFor({3}, 6);
       EXPECT_NE(room.Base(3), nullptr);
+      EXPECT_TRUE(usesItsOwnRoom());
 
       const size_t rooms = RoomCount(room);
       lightFor({1, 2}, 6);

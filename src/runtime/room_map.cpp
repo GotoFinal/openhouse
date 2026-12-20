@@ -529,7 +529,7 @@ bool RoomMap::Owns(const Room& room, uint32_t serial) const {
 
 bool RoomMap::Claims(const Room& room, uint32_t serial) const {
   if (!Places(room, serial)) return false;
-  const auto owner = [&](const Room& other) { return &other != &room && Owns(other, serial); };
+  const auto owner = [&](const Room& other) { return &other != &room && Owns(other, serial) && !Superseded(other); };
   return !room.bases.at(serial).guest || std::ranges::none_of(rooms_, owner);
 }
 
@@ -564,13 +564,23 @@ bool RoomMap::OfTwoRooms(uint32_t one, uint32_t other) const {
 // with the older copy claiming that station, never placed it.
 bool RoomMap::SamePlace(const Room& other) const {
   const Room* active = Active();
-  return active && SamePlace(*active, other);
+  return active ? SamePlace(*active, other) : Superseded(other);
 }
 
 bool RoomMap::SamePlace(const Room& room, const Room& other) const {
+  if (Superseded(other)) return true;
   if (&other == &room) return false;
   auto claimed = room.bases | std::views::keys | std::views::filter([&](uint32_t serial) { return Claims(room, serial); });
   return !claimed.empty() && std::ranges::all_of(claimed, [&](uint32_t serial) { return Claims(other, serial); });
+}
+
+bool RoomMap::Superseded(const Room& imported) const {
+  const auto shares = [&](const Room& learned) {
+    return learned.source != "steamvr" && std::ranges::any_of(learned.bases | std::views::keys, [&](uint32_t serial) {
+      return Owns(learned, serial) && Owns(imported, serial);
+    });
+  };
+  return imported.source == "steamvr" && std::ranges::any_of(rooms_, shares);
 }
 
 bool RoomMap::LitNow(const std::string& device, uint32_t serial) const {
@@ -624,7 +634,7 @@ bool RoomMap::SwitchRoomFor(uint32_t serial, double now, bool away) {
   int best = -1, bestScore = 0;
   for (size_t i = 0; i < rooms_.size(); ++i) {
     const Room& room = rooms_[i];
-    if (&room == active || !Claims(room, serial) || (!away && SamePlace(room))) continue;
+    if (&room == active || !Claims(room, serial) || (away ? Superseded(room) : SamePlace(room))) continue;
     int score;
     if (!voting) {
       score = VisibleIn(room, now);
