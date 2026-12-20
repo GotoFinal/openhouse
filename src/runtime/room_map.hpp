@@ -208,6 +208,8 @@ class RoomMap {
   // The origin seen for the first time this session: the room re-levelled from its
   // accelerometer if the stored level disagrees, the others relearned if it was reset
   bool LevelOrigin(Room& room, RoomBase& origin, const BaseDynamicState& dynamic);  // true: room stale
+  // Another room or a new one: the level and glides under way were the previous room's.
+  void ResetLevel();
   static void Suspect(RoomBase& base);
   void Loosen(RoomBase& base);
   void CheckAccel(uint32_t serial, const BaseDynamicState& dynamic, const Eigen::Vector3d* saved = nullptr);

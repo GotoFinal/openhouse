@@ -232,6 +232,15 @@ class DeviceTracker {
   uint64_t sortedFrames_ = 0, referencedFrames_ = 0;
   std::map<uint32_t, double> lastFrame_;  // last sweep time per base
   std::optional<double> preferLocatedSince_;
+  std::optional<double> unplacedPrimarySince_;
+  double unplacedResetAt_ = -1e300;
+  // Reacquiring on a placed base can fail (too weakly lit after all): not again at once, over and over.
+  static constexpr double kUnplacedRetryAfter = 3.0;
+  std::map<uint32_t, std::deque<double>> recentLit_;  // sync times of frames with 4+ sensors, 0.5 s
+  // A room still learning the base is given a moment; a room switched under the device doesn't learn it.
+  static constexpr double kUnplacedPrimaryFor = 1.0;
+  // Well-lit frames in 0.5 s from a base the room places: enough to bootstrap on.
+  static constexpr int kUnplacedPrimaryLitFrames = 4;
   uint64_t framesHandled_ = 0;
   // Light diagnostics, logged as a summary (LogLightDiagnostics): what became of each light frame handed to
   // the filter, how far behind the IMU the light was, and how long a processing pass took. For tracking that
@@ -312,6 +321,7 @@ class DeviceTracker {
   double holdDarkFor_ = 10;   // s
   std::optional<Eigen::Isometry3d> darkPose_;  // the covered device's held pose (SetHoldDark)
   const char* darkKind_ = "covered";          // StartHoldDark's kind, for the log
+  std::string darkRoom_;                      // the room the pose is held in
   Eigen::Isometry3d darkStart_ = Eigen::Isometry3d::Identity();  // the pose when the hold began
   double darkSince_ = 0, darkTurn_ = 0, darkRested_ = 0;  // Now() at its start, turn (rad), time at rest (s)
   Eigen::Vector3d darkBias0_ = Eigen::Vector3d::Zero(), darkBias_ = Eigen::Vector3d::Zero();  // carried gyro bias, and as learnt at rest
@@ -320,6 +330,7 @@ class DeviceTracker {
   // places a held device (the session may move it instead).
   std::unique_ptr<CoveredImu> coveredImu_;
   std::optional<Eigen::Isometry3d> lastLit_;
+  std::string lastLitRoom_;  // the room lastLit_ is in
   Eigen::Vector3d lastLitVelocity_ = Eigen::Vector3d::Zero();
   bool heldMovedBySession_ = false;
   Eigen::Vector3d darkOffset_ = Eigen::Vector3d::Zero();  // what the output still lags darkPose_ by (MoveHeld)

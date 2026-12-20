@@ -183,6 +183,9 @@ struct DeviceTrackerTestAccess {
   static void SetHeldPose(DeviceTracker& d, const Eigen::Isometry3d& pose) { d.heldPose_ = pose; }
   static bool HasHeldPose(const DeviceTracker& d) { return d.heldPose_.has_value(); }
   static void UpdateOutput(DeviceTracker& d) { d.UpdateOutput(); }
+  static bool HasLastLit(const DeviceTracker& d) { return d.lastLit_.has_value(); }
+  static bool EstimatesCovered(const DeviceTracker& d) { return d.coveredImu_ != nullptr; }
+  static void Carry(DeviceTracker& d) { d.carry_ = d.filter_->Filter(); }
   static void Check(DeviceTracker& d, double now) { d.latestImu_ = now; d.CheckHealth(); }
   static void Acquired(DeviceTracker& d) { d.OnAcquired(); }
   static void Frame(DeviceTracker& d, const OpticalFrame& f) { d.HandleFrame(f); }
@@ -194,6 +197,8 @@ struct DeviceTrackerTestAccess {
     d.SyncRoom();
     return d.reacquireOn_;
   }
+  static void Lit(DeviceTracker& d, uint32_t base, double time) { d.recentLit_[base].push_back(time); }
+  static uint32_t Avoided(const DeviceTracker& d) { return d.avoidBase_ ? d.avoidBase_->first : 0; }
 };
 }
 
@@ -1321,6 +1326,35 @@ TEST(DeviceRecovery, CoveredTrackerHoldsOnItsGyro) {
 }
 
 // Covered legs: a covered knee or foot swings around the joint above it.
+TEST(DeviceRecovery, ACoveredHoldEndsInAnotherRoom) {
+  using A = DeviceTrackerTestAccess;
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  DeviceTracker tracker("LHR-COVERED", model, &room);
+  tracker.OnBaseConfig(Config(1), {});
+  tracker.SetHoldDark(true, 60);
+  LighthouseDirect::Seed seed;
+  seed.base = 1; seed.calibrated = true; seed.time = 10.0;
+  seed.baseFromImu.translation() = Eigen::Vector3d(0, 0, -2);
+  ASSERT_TRUE(A::Core(tracker).SeedPose(seed));
+  A::Check(tracker, 11.9);
+  A::UpdateOutput(tracker);
+  A::Check(tracker, 12.1);
+  A::UpdateOutput(tracker);
+  ASSERT_TRUE(tracker.CoveredHold().has_value());
+  ASSERT_TRUE(tracker.Output().valid);
+  room.ForgetAll();
+  A::UpdateOutput(tracker);
+  EXPECT_FALSE(tracker.CoveredHold().has_value());
+  EXPECT_FALSE(tracker.Output().valid);
+}
+
 TEST(CoveredLegs, SwingsAroundThePivot) {
   const Eigen::Vector3d knee(0, 0.4, 0), foot(0, 0, 0.1);  // a 41 cm shin: a 90 deg swing moves it 58 cm
   const Eigen::Matrix3d r0 = Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitY()).toRotationMatrix();
@@ -1932,6 +1966,40 @@ TEST_F(SupportedPoseRecovery, RoutineRoomSyncNudgeKeepsRecentOpticalSupport) {
   EXPECT_EQ(DeviceTrackerTestAccess::Fitting(*tracker, 3), 2);
 }
 
+// Walking into another room switched the room under a controller tracking on the first room's base, with the new
+// room's base lit (as its alternate base): it stayed "acquiring" for good.
+TEST(DeviceRecovery, APrimaryBaseTheRoomDoesNotPlaceIsLeftForOneItDoes) {
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+  RoomMap room;
+  room.OnBaseSeen(Config(2), {});
+  ASSERT_TRUE(room.EstablishOrigin(2, {0.0, 0.0}, 1e-6));
+  DeviceTracker tracker("LHR-WALKED", model, &room);
+  for (uint32_t serial : {1u, 2u}) tracker.OnBaseConfig(Config(serial), {});
+  LighthouseDirect::Seed seed;
+  seed.base = 1; seed.calibrated = true; seed.time = 10.0;
+  seed.baseFromImu.translation() = Eigen::Vector3d(0, 0, -2);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).SeedPose(seed));
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).AddKnownAltBase(2, Pose(3, 0, 0, 90), 1e-4, 1e-4));
+  auto left = [&] {
+    bool r = false;
+    for (const auto& line : tracker.TakeLogs()) r |= line.find("has no place in the room") != std::string::npos;
+    return r;
+  };
+  DeviceTrackerTestAccess::Check(tracker, 10.1);
+  DeviceTrackerTestAccess::Check(tracker, 11.2);
+  ASSERT_TRUE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped()) << "base 2 is not lit";
+  EXPECT_FALSE(left());
+  for (int i = 0; i < 6; ++i) DeviceTrackerTestAccess::Lit(tracker, 2, 11.0 + 0.04 * i);
+  DeviceTrackerTestAccess::Check(tracker, 11.25);
+  EXPECT_FALSE(DeviceTrackerTestAccess::Core(tracker).Bootstrapped());
+  EXPECT_TRUE(left());
+  EXPECT_EQ(DeviceTrackerTestAccess::Avoided(tracker), 1u);
+}
+
 TEST(DeviceRecovery, InvalidImuCalibrationIsNeverCarriedOver) {
   TrackedObjectModel model;
   model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
@@ -2025,6 +2093,67 @@ std::string WriteTwoRooms() {
   std::ofstream(a) << ja.dump();
   std::filesystem::remove(b);
   return a;
+}
+const Eigen::Vector3d kUpright(0.024, -1.0, -0.008), kMounted(0.128, -0.738, 0.663);
+BaseDynamicState Gravity(const Eigen::Vector3d& g, bool cached = false) {
+  BaseDynamicState d;
+  d.accelDir = {float(g.x()), float(g.y()), float(g.z())};
+  d.sysUnlockCount = 13;
+  d.cached = cached;
+  return d;
+}
+// Origin 1 upright and base 2 placed; the origin was remounted before the session that loads it.
+std::string WriteRoomWithTurnedOrigin() {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-turned-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  RoomMap room;
+  room.OnBaseSeen(Config(1), Gravity(kUpright));
+  EXPECT_TRUE(room.EstablishOrigin(1, TiltFromUp(kUpright), 1e-6));
+  room.Observe("dev", 1, 2, Pose(3, 0.5, -2, 40).inverse() * room.Base(1)->worldFromBase, 1e-5, 1e-6, 0.0);
+  EXPECT_TRUE(room.Save(path));
+  testNow += 10;
+  return path;
+}
+size_t RoomCount(const RoomMap& room) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-count-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  EXPECT_TRUE(room.Save(path));
+  const size_t count = nlohmann::json::parse(ReadFile(path))["rooms"].size();
+  std::filesystem::remove(path);
+  return count;
+}
+std::string TempRoomPath(const std::string& name) {
+  return (std::filesystem::temp_directory_path() / ("lh-test-" + name + "-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+}
+// b's rooms added to a's file, every origin's level settled.
+std::string MergeRooms(const std::string& a, const std::string& b) {
+  auto ja = nlohmann::json::parse(ReadFile(a)), jb = nlohmann::json::parse(ReadFile(b));
+  for (auto& r : jb["rooms"]) ja["rooms"].push_back(r);
+  for (auto& c : jb["baseStations"])
+    if (std::ranges::none_of(ja["baseStations"], [&](const auto& mine) { return mine["serial"] == c["serial"]; }))
+      ja["baseStations"].push_back(c);
+  for (auto& r : ja["rooms"])
+    for (auto& base : r["bases"])
+      if (base.value("origin", false)) base["levelSamples"] = 30;
+  std::ofstream(a) << ja.dump();
+  std::filesystem::remove(b);
+  return a;
+}
+// Room A: origin 1 and base 2. Room B: origin 3 and base 2, placed elsewhere in its frame.
+std::string WriteRoomsSharingABase() {
+  const auto a = TempRoomPath("share-a"), b = TempRoomPath("share-b");
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  EXPECT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  room.OnBaseSeen(Config(2), {});
+  room.ApplySolved(2, Pose(3, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4);
+  EXPECT_TRUE(room.Save(a));
+  testNow += 10;
+  RoomMap other;
+  other.OnBaseSeen(Config(3), {});
+  EXPECT_TRUE(other.EstablishOrigin(3, {0.0, 0.0}, 1e-6));
+  other.OnBaseSeen(Config(2), {});
+  other.ApplySolved(2, Pose(-1, 0.2, 4, -90), 1e-6, 1e-7, 150, 1e-4);
+  EXPECT_TRUE(other.Save(b));
+  return MergeRooms(a, b);
 }
 }  // namespace
 
@@ -2126,6 +2255,155 @@ TEST(RoomMap, LightDoesNotGoBackToAStaleRoom) {
   EXPECT_EQ(room.Active()->id, fresh);
   RoomMap::SetClockForTest(nullptr);
   std::filesystem::remove(a);
+}
+
+// The pose the light last gave is the last room's too, and so is the accelerometer's estimate that runs from it:
+// it would place a hold begun in the next room.
+TEST(DeviceRecovery, TheLastLitPoseEndsInAnotherRoom) {
+  using A = DeviceTrackerTestAccess;
+  RoomMap::SetClockForTest(&TestClock);
+  TrackedObjectModel model;
+  model.points = {{{-0.08, -0.07, -0.02}}, {{0.08, -0.07, 0.02}}, {{-0.08, 0.07, 0.03}},
+                  {{0.08, 0.07, -0.03}}, {{0, 0, 0.08}}, {{0.04, 0.01, -0.06}}};
+  model.normals.assign(6, {0, 0, 1});
+  for (int i = 0; i < 6; ++i) model.channelToIndex[i] = i;
+  RoomMap room;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  DeviceTracker tracker("LHR-COVERED", model, &room);
+  tracker.OnBaseConfig(Config(1), {});
+  tracker.SetHoldDark(true, 60);
+  LighthouseDirect::Seed seed;
+  seed.base = 1; seed.calibrated = true; seed.time = 10.0;
+  seed.baseFromImu.translation() = Eigen::Vector3d(0, 0, -2);
+  ASSERT_TRUE(A::Core(tracker).SeedPose(seed));
+  A::Check(tracker, 10.0);
+  A::UpdateOutput(tracker);
+  A::Carry(tracker);
+  A::Check(tracker, 10.3);
+  A::UpdateOutput(tracker);
+  ASSERT_FALSE(tracker.CoveredHold().has_value());
+  ASSERT_TRUE(A::HasLastLit(tracker));
+  ASSERT_TRUE(A::EstimatesCovered(tracker));
+  const std::string last = room.Active()->id;
+  room.ForgetAll();
+  testNow += 2;
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+  ASSERT_NE(room.Active(), nullptr);
+  ASSERT_NE(room.Active()->id, last);
+  A::UpdateOutput(tracker);
+  EXPECT_FALSE(A::HasLastLit(tracker));
+  EXPECT_FALSE(A::EstimatesCovered(tracker));
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// The level being glided in belongs to the room it was learned in, not to the room switched to.
+TEST(RoomMap, SwitchingRoomsDropsTheLevelBeingGlidedIn) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto a = WriteTwoRooms();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(a));
+  std::filesystem::remove(a);
+  room.OnBaseSeen(Config(0x11), {});
+  ASSERT_NE(room.Active(), nullptr);
+  const std::string first = room.Active()->id;
+  room.Advance(0);
+  room.RefineOriginTilt(0x11, {0.10, 0.0}, 1e-6, 0);
+  testNow += 60;
+  room.OnBaseSeen(Config(0x22), {});
+  ASSERT_NE(room.Active()->id, first);
+  const Eigen::Matrix3d before = room.Base(0x22)->worldFromBase.rotation();
+  double worst = 0;
+  for (int i = 1; i < 100; ++i) {
+    room.Advance(0.1 * i);
+    room.RefineOriginTilt(0x22, {0.0, 0.0}, 1e-6, 0.1 * i);
+    worst = std::max(worst, Eigen::AngleAxisd(before.transpose() * room.Base(0x22)->worldFromBase.rotation()).angle());
+  }
+  EXPECT_LT(worst, 1e-6);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+// Room A's level is being refined when the room changes; in room B the devices report B's stored level.
+TEST(RoomMap, TheOtherRoomsLevelTargetIsNotAppliedAfterASwitch) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto a = TempRoomPath("level-a"), b = TempRoomPath("level-b");
+  {
+    RoomMap room;
+    room.OnBaseSeen(Config(0x11), Gravity(kUpright));
+    ASSERT_TRUE(room.EstablishOrigin(0x11, TiltFromUp(kUpright), 1e-6));
+    ASSERT_TRUE(room.Save(a));
+    testNow += 10;
+    RoomMap other;
+    other.OnBaseSeen(Config(0x22), Gravity(kMounted));
+    ASSERT_TRUE(other.EstablishOrigin(0x22, TiltFromUp(kMounted), 1e-6));
+    ASSERT_TRUE(other.Save(b));
+  }
+  RoomMap room;
+  ASSERT_TRUE(room.Load(MergeRooms(a, b)));
+  std::filesystem::remove(a);
+  room.OnBaseSeen(Config(0x11), Gravity(kUpright));
+  const std::string first = room.Active()->id;
+  auto tilt = TiltFromUp(kUpright);
+  tilt[0] += kRadiansPerDegree;
+  double t = 100;
+  for (; t < 120; t += 0.01) {
+    room.Advance(t);
+    room.RefineOriginTilt(0x11, tilt, 1e-6, t);
+  }
+  testNow += 30;
+  room.OnBaseSeen(Config(0x22), Gravity(kMounted));
+  ASSERT_NE(room.Active()->id, first);
+  const Eigen::Isometry3d before = room.Base(0x22)->worldFromBase;
+  for (; t < 180; t += 0.01) {
+    room.Advance(t);
+    room.RefineOriginTilt(0x22, TiltFromUp(kMounted), 1e-6, t);
+  }
+  EXPECT_LT(Eigen::AngleAxisd(before.rotation().transpose() * room.Base(0x22)->worldFromBase.rotation()).angle(),
+            0.1 * kRadiansPerDegree);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AGlideFromTheOtherRoomIsNotAppliedAfterASwitch) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = WriteRoomsSharingABase();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(path));
+  std::filesystem::remove(path);
+  room.OnBaseSeen(Config(1), {});
+  room.OnBaseSeen(Config(2), {});
+  const std::string first = room.Active()->id;
+  room.ApplySolved(2, Eigen::Translation3d(0.02, 0, 0) * Pose(3, 0.5, -2, 40), 1e-6, 1e-7, 150, 1e-4, 50);
+  testNow += 30;
+  room.OnBaseSeen(Config(3), {});
+  ASSERT_NE(room.Active()->id, first);
+  const Eigen::Isometry3d before = room.Base(2)->worldFromBase;
+  for (double t = 100; t < 102; t += 0.01) room.Advance(t);
+  EXPECT_LT((room.Base(2)->worldFromBase.translation() - before.translation()).norm(), 1e-6);
+  RoomMap::SetClockForTest(nullptr);
+}
+
+TEST(RoomMap, AnOriginRelearnDoesNotCarryOverToTheOtherRoom) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = WriteRoomsSharingABase();
+  RoomMap room;
+  ASSERT_TRUE(room.Load(path));
+  std::filesystem::remove(path);
+  room.OnBaseSeen(Config(1), {});
+  room.OnBaseSeen(Config(2), {});
+  const std::string first = room.Active()->id;
+  room.Bump(1, "test");
+  ASSERT_TRUE(room.OriginRelearning());
+  const uint64_t bumps = room.Bumps();
+  testNow += 30;
+  room.OnBaseSeen(Config(3), {});
+  ASSERT_NE(room.Active()->id, first);
+  EXPECT_NE(room.Bumps(), bumps) << "a solve under way is from the other room's keyframes";
+  EXPECT_FALSE(room.OriginRelearning());
+  const Eigen::Isometry3d before = room.Base(3)->worldFromBase;
+  room.ApplyOriginSolved(Pose(1, 0, 0, 10), 1e-6, 50);
+  EXPECT_TRUE(room.Base(3)->worldFromBase.isApprox(before, 1e-9));
+  RoomMap::SetClockForTest(nullptr);
 }
 
 struct ReplayResult {

@@ -399,6 +399,7 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
     room.updated = Now();
     rooms_.push_back(room);
     active_ = int(rooms_.size()) - 1;
+    ResetLevel();
     Log("Created new room " + room.id + " (no stored room contains base " + Hex(serial) + ")");
     Changed();
   }
@@ -411,7 +412,7 @@ void RoomMap::OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynam
       fresh.updated = Now();
       rooms_.push_back(fresh);
       active_ = int(rooms_.size()) - 1;
-      solvedTarget_.clear();
+      ResetLevel();
       keptGravity_.clear();  // a new room: its bases are learned where they are now
       Log("Created new room " + fresh.id);
       Changed();
@@ -467,9 +468,20 @@ bool RoomMap::SwitchRoomFor(uint32_t serial, double now) {
   }
   if (best < 0) return false;
   active_ = best;
+  ResetLevel();
   Log("Using room " + rooms_[size_t(best)].id + " (base " + Hex(serial) + ")");
   ++revision_;
   return true;
+}
+
+void RoomMap::ResetLevel() {
+  levelTarget_.reset();
+  levelUp_.reset();
+  levelSampleAt_ = levelTime_ = levelTargetAt_ = std::numeric_limits<double>::quiet_NaN();
+  levelled_ = false;
+  solvedTarget_.clear();
+  originRelearn_ = false;
+  ++bumps_;  // a solve under way was made in the previous room
 }
 
 // Once a session, when the origin is first seen: its own accelerometer (OOTX) against
@@ -1138,15 +1150,10 @@ void RoomMap::ForgetAll() {
   lightChoiceAt_ = -1;
   lastObservation_.clear();
   relearned_.clear();
-  levelTarget_.reset();
-  levelUp_.reset();
-  levelSampleAt_ = std::numeric_limits<double>::quiet_NaN();
-  levelTime_ = advanceTime_ = levelTargetAt_ = std::numeric_limits<double>::quiet_NaN();
-  solvedTarget_.clear();
-  levelled_ = false;
+  ResetLevel();
+  advanceTime_ = std::numeric_limits<double>::quiet_NaN();
   accel_.clear();
   keptGravity_.clear();
-  originRelearn_ = false;
   ++originEpoch_;
   Log("Room map forgotten; learning a new room");
   ++revision_;

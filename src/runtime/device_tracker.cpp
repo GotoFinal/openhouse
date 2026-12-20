@@ -175,6 +175,7 @@ void DeviceTracker::StartHoldDark(const char* kind) {
   if (!holdDark_ || darkPose_ || imuDisabled_ || !output_.valid || !carry_) return;
   darkPose_ = darkStart_ = output_.worldFromImu;
   heldMovedBySession_ = false;
+  darkRoom_ = room_->Active() ? room_->Active()->id : std::string();
   darkSince_ = Now();
   darkTurn_ = darkRested_ = darkAccelSq_ = 0;
   darkOffset_.setZero();
@@ -484,6 +485,13 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
   if (frame.baseSerial) {
     lastFrame_[frame.baseSerial] = frame.syncTime;
     room_->OnBaseLight(frame.baseSerial);
+    std::set<int> sensors;
+    for (const auto& s : frame.samples) sensors.insert(s.sensor);
+    if (sensors.size() >= 4) {
+      auto& lit = recentLit_[frame.baseSerial];
+      lit.push_back(frame.syncTime);
+      while (lit.front() < frame.syncTime - 0.5) lit.pop_front();
+    }
   }
   // Frames carry the time between their base's sweeps in idealPeriod (1/60 stock).
   sweepInterval_ = frame.idealPeriod > 0 ? frame.idealPeriod : sweepInterval_;
@@ -1005,6 +1013,36 @@ void DeviceTracker::CheckHealth() {
       return;
     }
   }
+  // Not stock: the room has no place for the primary base (walked into another room, the room switched under the
+  // device) while a base the room places is in view. Light of the new room's bases still fits the filter as
+  // alternate-base updates, so the device never lost its light and stayed "acquiring" for good (live: a controller
+  // and a tracker, minutes after walking back).
+  if (!stock) {
+    const uint32_t primary = filter_->BaseSerial(0);
+    if (primary && room_->Active() && !room_->Base(primary)) {
+      if (!unplacedPrimarySince_) unplacedPrimarySince_ = Now();
+      const bool locatedLit = std::ranges::any_of(recentLit_, [&](const auto& entry) {
+        return entry.first != primary && room_->Base(entry.first) &&
+               std::ranges::count_if(entry.second, [&](double t) { return Now() - t < 0.5; }) >= kUnplacedPrimaryLitFrames;
+      });
+      if (locatedLit && Now() - *unplacedPrimarySince_ > kUnplacedPrimaryFor && Now() - unplacedResetAt_ > kUnplacedRetryAfter) {
+        char text[128];
+        std::snprintf(text, sizeof text, "primary base %08X has no place in the room: reacquiring on a base it has", primary);
+        Log(text);
+        const auto& f = filter_->Filter();
+        if (f.updateCount > 200 && f.CalibrationHealthy()) carry_ = f;
+        unplacedPrimarySince_.reset();
+        unplacedResetAt_ = Now();
+        ResetFilter();
+        // The primary is often the best lit base still (a station by the doorway): bootstrapped on again at once,
+        // the device was back here every kUnplacedRetryAfter.
+        avoidBase_ = std::make_pair(primary, Now() + 1.0);
+        return;
+      }
+    } else {
+      unplacedPrimarySince_.reset();
+    }
+  }
   if (!stock && multiRoom_) {
     const uint32_t primary = filter_->BaseSerial(0);
     // Well-lit frames (>= 4 sensors) the filter used in the last 0.5 s, and the last
@@ -1217,6 +1255,15 @@ TrackerOutput DeviceTracker::RawOutput() const {
 //    snapped back when light returned). Orientation stays the IMU's.
 void DeviceTracker::UpdateOutput() {
   TrackerOutput raw = RawOutput();
+  // A held pose is in the frame of the room it was held in: shown in the next room's, it is somewhere else, and
+  // the light coming back there glided the device across both. So is the last lit pose: a hold begun in the next
+  // room would be placed by the accelerometer's estimate from it.
+  const Room* active = room_->Active();
+  if (darkPose_ && (!active || active->id != darkRoom_)) EndHoldDark("another room");
+  if (lastLit_ && (!active || active->id != lastLitRoom_)) {
+    lastLit_.reset();
+    coveredImu_.reset();
+  }
   // A deliberate primary switch (CheckHealth) reacquires within ~0.1 s: hold the last
   // pose as coasting meanwhile instead of telling the host the device is lost.
   if (!raw.valid && output_.valid && switchedAt_ && Now() - *switchedAt_ < 0.5) {
@@ -1372,6 +1419,7 @@ void DeviceTracker::UpdateOutput() {
   // there, so a covered hold 2 s later has the motion since the light went, not the filter's coast.
   if (out.valid && out.state == TrackingState::Tracking) {
     lastLit_ = out.worldFromImu;
+    lastLitRoom_ = active ? active->id : std::string();
     lastLitVelocity_ = out.velocity;
     if (!darkPose_) coveredImu_.reset();
   } else if (holdDark_ && !coveredImu_ && !darkPose_ && lastLit_ && carry_ && !imuDisabled_) {
