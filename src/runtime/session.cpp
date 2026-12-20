@@ -214,6 +214,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   }
   std::vector<SessionEvent> PollEvents() override;
   void ResetRoom() override;
+  bool ResetRoomInUse() override;
   void SetDeviceEnabled(const std::string& serial, bool enabled) override;
   void SetDeviceImuDisabled(const std::string& serial, bool disabled) override;
   std::vector<Receiver> Receivers() const override {
@@ -557,7 +558,7 @@ class SessionImpl final : public Session, public InputSinkBase {
   bool Enabled(const DeviceId& id) const { return !disabled_.count(id); }
   void CollectLogs(Device* d);
   void MaybeSave();
-  void ResetRoomLocked(const std::string& why);
+  bool ResetRoomLocked(const std::string& why, bool everyRoom = true);
   bool LightMovedLockedBase(const RoomSolveOutput& out);
   std::map<uint32_t, int> lightStrikes_;  // LightMovedLockedBase: solves in a row that moved it
   std::map<uint32_t, double> lightCooldown_;  // and until when (now_) it doesn't again
@@ -2818,10 +2819,18 @@ void SessionImpl::ResetRoom() {
   ResetRoomLocked("reset requested");
 }
 
-void SessionImpl::ResetRoomLocked(const std::string& why) {
-  // Every room goes, and with it everything learned against it: keyframes, solves in
+bool SessionImpl::ResetRoomInUse() {
+  std::lock_guard lock(mutex_);
+  return ResetRoomLocked("reset requested", false);
+}
+
+bool SessionImpl::ResetRoomLocked(const std::string& why, bool everyRoom) {
+  // The room goes, and with it everything learned against it: keyframes, solves in
   // flight, and each device's filter (its base frames and alt-base relationships).
-  room_.ForgetAll();
+  if (everyRoom)
+    room_.ForgetAll();
+  else if (!room_.ForgetRoomInUse())
+    return false;
   keyframes_.Clear();
   lastSolved_.clear();
   solveInterval_ = 1.0;
@@ -2867,8 +2876,10 @@ void SessionImpl::ResetRoomLocked(const std::string& why) {
       Emit(SessionEventType::Log, "", "saving the room map: " + err, LogLevel::Warn);
     }
   }
-  Emit(SessionEventType::RoomChanged, "", "room reset (" + why + "): every base station is relearned");
+  Emit(SessionEventType::RoomChanged, "", everyRoom ? "room reset (" + why + "): every base station is relearned"
+                                                    : "room in use reset (" + why + "): its base stations are relearned");
   CollectLogs(nullptr);
+  return true;
 }
 
 void SessionImpl::WatchRoomFile(bool now) {

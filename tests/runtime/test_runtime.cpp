@@ -4081,6 +4081,43 @@ TEST(RoomMap, LightMovesToARoomThatSharesABase) {
   RoomMap::SetClockForTest(nullptr);
 }
 
+// Rooms A (1 and 2) and B (3 and 2) share base 2; A' is A learned again.
+TEST(RoomMap, ResettingTheRoomInUseKeepsTheOtherPlacesRooms) {
+  RoomMap::SetClockForTest(&TestClock);
+  const auto path = WriteRoomsSharingABase();
+  const auto again = TempRoomPath("share-a-again");
+  {
+    testNow += 10;
+    RoomMap room;
+    room.OnBaseSeen(Config(1), {});
+    EXPECT_TRUE(room.EstablishOrigin(1, {0.0, 0.0}, 1e-6));
+    room.OnBaseSeen(Config(2), {});
+    room.ApplySolved(2, Pose(3, 0.5, -2, 41), 1e-6, 1e-7, 150, 1e-4);
+    EXPECT_TRUE(room.Save(again));
+  }
+  MergeRooms(path, again);
+  RoomMap room;
+  ASSERT_TRUE(room.Load(path));
+  std::filesystem::remove(path);
+  EXPECT_FALSE(room.ForgetRoomInUse());
+  EXPECT_EQ(RoomCount(room), 3u);
+
+  room.OnBaseSeen(Config(1), {});
+  ASSERT_NE(room.Active(), nullptr);
+  EXPECT_TRUE(room.ForgetRoomInUse());
+  EXPECT_EQ(room.Active(), nullptr);
+  EXPECT_EQ(RoomCount(room), 1u);
+
+  testNow += 1;
+  room.OnBaseSeen(Config(3), {});
+  ASSERT_NE(room.Active(), nullptr);
+  EXPECT_TRUE(room.Active()->bases.contains(2));
+  testNow += 1;
+  room.ForgetAll();
+  EXPECT_EQ(RoomCount(room), 0u);
+  RoomMap::SetClockForTest(nullptr);
+}
+
 struct ReplayResult {
   std::vector<SessionEvent> events;
   std::map<std::string, int> valid, total;

@@ -414,8 +414,13 @@ void Ui::RoomActions() {
   ImGui::EndDisabled();
   ImGui::BeginDisabled(!connected);
   if (BigButton(TR("Reset room"), -1)) ImGui::OpenPopup(TR("Reset the room?"));
+  Tip(TR("Relearns the base stations of the room in use; your other rooms are kept"));
+  if (BigButton(TR("Reset all rooms"), -1)) ImGui::OpenPopup(TR("Reset all rooms?"));
   ImGui::EndDisabled();
-  if (Confirm(TR("Reset the room?"), TR("All base stations will be learned again."))) Send(R"({"cmd":"resetRoom"})", "Reset room");
+  if (Confirm(TR("Reset the room?"), TR("The base stations of the room in use will be learned again. Other rooms are kept.")))
+    Send(R"({"cmd":"resetRoom","all":false})", "Reset room");
+  if (Confirm(TR("Reset all rooms?"), TR("Every room is forgotten and all base stations will be learned again.")))
+    Send(R"({"cmd":"resetRoom"})", "Reset all rooms");
 }
 
 void Ui::CopyServerLog() {

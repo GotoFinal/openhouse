@@ -42,7 +42,7 @@
 //   {"type":"command","id":N,"cmd":"set","key":"<SteamVR settings key>","value":V}
 //   {"type":"command","id":N,"cmd":"record","on":B}       Record Session (off saves the report)
 //   {"type":"command","id":N,"cmd":"saveRecent"}          the last minutes as a recording, with a report
-//   {"type":"command","id":N,"cmd":"resetRoom"}           {"cmd":"saveReport"}
+//   {"type":"command","id":N,"cmd":"resetRoom","all":B}   (false: only the room in use)   {"cmd":"saveReport"}
 //   {"type":"command","id":N,"cmd":"identify"|"powerOff","serial":"LHR-..."}
 //   {"type":"command","id":N,"cmd":"enable","serial":"LHR-...","enabled":B}
 //   {"type":"command","id":N,"cmd":"imu","serial":"LHR-...","enabled":B}   (false: optical-only tracking)

@@ -2682,6 +2682,11 @@ class Provider : public IServerTrackedDeviceProvider {
       return true;
     }
     if (cmd == "resetRoom") {
+      if (!j.value("all", true)) {
+        if (!session_->ResetRoomInUse()) { *error = "no room is in use"; return false; }
+        Log("room in use reset from openhouse-overlay");
+        return true;
+      }
       Log("room reset from openhouse-overlay");
       session_->ResetRoom();
       return true;

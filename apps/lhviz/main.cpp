@@ -417,7 +417,9 @@ int main(int argc, char** argv) {
                 snap.roomId.empty() ? "-" : snap.roomId.c_str(), static_cast<unsigned long long>(snap.roomRevision),
                 snap.hostTime);
     if (session->Finished()) { ImGui::SameLine(); ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "  replay finished"); }
-    if (ImGui::Button("Reset room")) session->ResetRoom();
+    if (ImGui::Button("Reset room")) session->ResetRoomInUse();
+    ImGui::SameLine();
+    if (ImGui::Button("Reset all rooms")) session->ResetRoom();
     ImGui::SameLine();
     if (ImGui::Button("Save room")) {
       std::string err;

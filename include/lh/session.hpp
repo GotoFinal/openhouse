@@ -455,6 +455,9 @@ class Session {
   // Forgets every room (as if the room map file were deleted) and relearns from scratch;
   // the file is rewritten. Also done when the room map file is deleted while running.
   virtual void ResetRoom() = 0;
+  // Forgets the room in use and older rooms of the same place, keeping the other rooms. False when no
+  // room is in use.
+  virtual bool ResetRoomInUse() = 0;
   // Bumps on every ResetRoom (readers that hold anything room-relative drop it).
   virtual uint64_t RoomResets() const = 0;
   virtual bool SaveRoom(std::string* error = nullptr) = 0;

@@ -214,6 +214,9 @@ class RoomMap {
   // Drops every room and all session learning (as a fresh start without a file); base
   // calibrations and OOTX frames are kept. The next OnBaseSeen starts a new room.
   void ForgetAll();
+  // Drops the room in use and every room with two of its bases (the same place learned before), and all
+  // session learning; the other rooms stay. False when no room is in use.
+  bool ForgetRoomInUse();
 
   std::vector<std::string> TakeLogs();
   // Diagnostics: a frozen room is never learned from or refined.
@@ -221,6 +224,7 @@ class RoomMap {
 
  private:
   Room* ActiveRoom() { return active_ < 0 ? nullptr : &rooms_[size_t(active_)]; }
+  void ForgetSession();
   void Log(std::string text) { logs_.push_back(std::move(text)); }
   // The origin seen: the others are suspect if it was power cycled since the room was stored.
   void CheckOriginReset(Room& room, RoomBase& origin, const BaseDynamicState& dynamic);

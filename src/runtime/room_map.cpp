@@ -1672,6 +1672,34 @@ void RoomMap::ResetActive() {
 
 void RoomMap::ForgetAll() {
   rooms_.clear();
+  ForgetSession();
+  Log("Room map forgotten; learning a new room");
+  ++revision_;
+  dirty_ = true;
+}
+
+bool RoomMap::ForgetRoomInUse() {
+  const Room* inUse = Active();
+  if (!inUse) return false;
+  const std::string id = inUse->id;
+  const auto own = [](const auto& entry) { return !entry.second.guest; };
+  auto inUseBases = inUse->bases | std::views::filter(own) | std::views::keys;
+  const std::set<uint32_t> bases(inUseBases.begin(), inUseBases.end());
+  // One base in common is a station seen through a doorway; two place the same stations again.
+  const auto samePlace = [&](const Room& room) {
+    return room.id == id ||
+           std::ranges::count_if(room.bases | std::views::filter(own) | std::views::keys, [&](uint32_t serial) { return bases.contains(serial); }) >= 2;
+  };
+  const size_t forgotten = std::erase_if(rooms_, samePlace);
+  ForgetSession();
+  Log("Room " + id + " forgotten" + (forgotten > 1 ? " with " + std::to_string(forgotten - 1) + " other room(s) of the same place" : "") +
+      "; relearning its base stations");
+  ++revision_;
+  dirty_ = true;
+  return true;
+}
+
+void RoomMap::ForgetSession() {
   active_ = -1;
   seenResetCount_.clear();
   lastSeen_.clear();
@@ -1688,9 +1716,6 @@ void RoomMap::ForgetAll() {
   savedUp_.clear();
   turnedSinceSaved_.clear();
   ++originEpoch_;
-  Log("Room map forgotten; learning a new room");
-  ++revision_;
-  dirty_ = true;
 }
 
 std::vector<std::string> RoomMap::TakeLogs() {

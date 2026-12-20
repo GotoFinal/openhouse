@@ -1099,6 +1099,7 @@ struct PairingSession : lh::Session {
   bool Haptic(const std::string&, double, double, double) override { return false; }
   bool PowerOff(const std::string&) override { return false; }
   void ResetRoom() override {}
+  bool ResetRoomInUse() override { return false; }
   uint64_t RoomResets() const override { return 0; }
   bool SaveRoom(std::string*) override { return true; }
 };
