@@ -484,7 +484,7 @@ void DeviceTracker::HandleFrame(const OpticalFrame& incoming) {
 
   if (frame.baseSerial) {
     lastFrame_[frame.baseSerial] = frame.syncTime;
-    room_->OnBaseLight(frame.baseSerial);
+    room_->OnBaseLight(frame.baseSerial, id_, InUse());
     std::set<int> sensors;
     for (const auto& s : frame.samples) sensors.insert(s.sensor);
     if (sensors.size() >= 4) {
@@ -1439,6 +1439,11 @@ TrackerOutput DeviceTracker::Output() const {
   return out;
 }
 
+bool DeviceTracker::InUse() const {
+  const double still = Now() - lastMovedAt_;
+  return charging_ ? still < kChargingInUseFor : imuDisabled_ || still < kInUseFor;
+}
+
 // Physically still (lying on a bed or a desk, standing in a charger): the gyro, less
 // the filter's bias, below ~0.9 deg/s and the accelerometer within 0.04 m/s^2 of its
 // running mean, for 0.5 s. A hand held in the air doesn't get there; any motion
@@ -1460,10 +1465,14 @@ void DeviceTracker::TrackStillness(const ImuSample& s, double dt) {
   // from the slow mean a 10 cm slide in 1 s shows. The lit hold-still keeps the old check.
   const double kAccel = holding ? 0.08 : 0.04;
   const double accel = (a - (holding ? accelSlow_ : accelMean_)).norm();
+  const double jolt = (a - accelMean_).norm();
   accelMean_ += 0.05 * (a - accelMean_);
   accelSlow_ += std::min(1.0, dt / 0.5) * (a - accelSlow_);
   const bool quiet = calibrated && !s.saturated && gyro < kGyro && accel < kAccel && !turning;
   const bool moving = !calibrated || s.saturated || gyro > 2 * kGyro || accel > 2 * kAccel || turning;
+  // Clearly handled or worn, calibrated or not (an uncalibrated gyro's bias is far below kMovedGyro).
+  constexpr double kMovedGyro = 0.2, kMovedAccel = 0.3;
+  if (s.saturated || gyro > kMovedGyro || jolt > kMovedAccel) lastMovedAt_ = s.time;
   if (holding) {
     if (moving && (quietSince_ || still_)) {
       darkRestarts_[0] += gyro > 2 * kGyro;

@@ -104,6 +104,10 @@ class DeviceTracker {
     darkPose_->translation() = p;
     output_.worldFromImu.translation() = p + darkOffset_;  // the output holds darkPose_ while covered
   }
+  void SetCharging(bool on) { charging_ = on; }
+  // Worn or held: clearly moved in the last kInUseFor, or kChargingInUseFor while charging. The room choice goes by
+  // these devices' light only: a tracker left in another room lies still there.
+  bool InUse() const;
   void SetSmoothing(double position, double rotation) {
     smoothPosition_ = std::max(0.0, position);
     smoothRotation_ = std::max(0.0, rotation);
@@ -241,6 +245,12 @@ class DeviceTracker {
   static constexpr double kUnplacedPrimaryFor = 1.0;
   // Well-lit frames in 0.5 s from a base the room places: enough to bootstrap on.
   static constexpr int kUnplacedPrimaryLitFrames = 4;
+  bool charging_ = false;
+  double lastMovedAt_ = -1e300;  // IMU time
+  // Long enough for a player standing still a while; a tracker put down stops counting after it.
+  static constexpr double kInUseFor = 120;
+  // A controller played with on its charging cable keeps moving; a device put on a charger stops counting this soon.
+  static constexpr double kChargingInUseFor = 10;
   uint64_t framesHandled_ = 0;
   // Light diagnostics, logged as a summary (LogLightDiagnostics): what became of each light frame handed to
   // the filter, how far behind the IMU the light was, and how long a processing pass took. For tracking that

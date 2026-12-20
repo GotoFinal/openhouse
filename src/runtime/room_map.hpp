@@ -39,6 +39,7 @@ struct RoomBase {
   int farSolves = 0;              // consecutive room solves far off the map (ApplySolved)
   bool solved = false;            // pose owned by the room solver (no filter blending)
   bool relearn = false;           // bumped this session: the next confident solve is taken whole
+  bool placedThisSession = false; // by the light: the room has it there, whatever its accelerometer says
   uint32_t epoch = 0;             // bumps each time the base is re-placed (moved, knocked): devices resync
   int levelSamples = 0;           // origin: device tilt estimates averaged into the room's level (RefineOriginTilt)
 };
@@ -77,8 +78,9 @@ class RoomMap {
   // A base became visible (OOTX). May switch/create the active room.
   void OnBaseSeen(const BaseConfig& config, const BaseDynamicState& dynamic);
   // A base's sweep reached a device (DeviceTracker). May switch the active room: walking from one room
-  // into another, the second is chosen once the first's light is gone, not once its OOTX is.
-  void OnBaseLight(uint32_t serial);
+  // into another, the second is chosen once the first's light is gone, not once its OOTX is. While any
+  // device in use (DeviceTracker::InUse) has light, the room goes by those devices only.
+  void OnBaseLight(uint32_t serial, const std::string& device = {}, bool inUse = false);
   // Base calibrations remembered from earlier sessions / SteamVR.
   const std::map<uint32_t, std::pair<BaseConfig, BaseDynamicState>>& KnownConfigs() const { return configs_; }
   // OOTX frames (data bits) per base, for fast identification.
@@ -89,6 +91,8 @@ class RoomMap {
   void SetConflictedBases(std::set<uint32_t> bases);
   bool Conflicted(uint32_t serial) const { return conflictedBases_.contains(serial); }
   const RoomBase* Base(uint32_t serial) const;
+  // Another room than the active one claims it: it stays that room's.
+  bool ClaimedElsewhere(uint32_t serial) const;
   // Placed but not trusted (relearning, or 1 cm+ uncertain) for kStuckFor running (host time, SetClock):
   // only a room solve places it again. Mixing light, keyframes are taken for it then (DeviceTracker).
   bool Stuck(uint32_t serial);
@@ -149,7 +153,7 @@ class RoomMap {
   // outside both uncertainties three times running is a moved base: taken whole.
   void ApplySolved(uint32_t serial, const Eigen::Isometry3d& worldFromBase, double positionVariance,
                    double rotationVariance, int keyframes, double rms, int fresh = -1, int devices = 2,
-                   double span = 1e9);
+                   double span = 1e9, int linkedDevices = 0, int linkedSeconds = 0);
   // A better tilt for the origin base (e.g. after a device calibrated on it):
   // re-levels the whole room once the variance is clearly lower.
   // Moves bases toward their latest room-solver poses, rate-limited (session time).
@@ -205,9 +209,14 @@ class RoomMap {
  private:
   Room* ActiveRoom() { return active_ < 0 ? nullptr : &rooms_[size_t(active_)]; }
   void Log(std::string text) { logs_.push_back(std::move(text)); }
-  // The origin seen for the first time this session: the room re-levelled from its
-  // accelerometer if the stored level disagrees, the others relearned if it was reset
-  bool LevelOrigin(Room& room, RoomBase& origin, const BaseDynamicState& dynamic);  // true: room stale
+  // The origin seen: the others are suspect if it was power cycled since the room was stored.
+  void CheckOriginReset(Room& room, RoomBase& origin, const BaseDynamicState& dynamic);
+  // Its accelerometer more than kStaleRad off its pose in the room; in degrees, < 0 if not.
+  double TurnedDegrees(const Room& room, uint32_t serial) const;
+  bool Settling(const Room& room, const RoomBase& base) const;
+  // Its origin turned: the room is kept, unused.
+  bool Stale(const Room& room) const;
+  void CreateRoom(const std::string& why);
   // Another room or a new one: the level and glides under way were the previous room's.
   void ResetLevel();
   static void Suspect(RoomBase& base);
@@ -223,10 +232,28 @@ class RoomMap {
   std::map<uint32_t, int> seenResetCount_;  // this session
   std::map<uint32_t, double> lastSeen_;     // when each base's calibration last came (HostNow())
   std::map<uint32_t, double> lastLight_;    // when each base's sweep last reached a device (HostNow())
-  double lightChoiceAt_ = -1;
+  std::map<uint32_t, double> lightChoiceAt_;  // when each base's light last chose the room (HostNow())
+  struct DeviceLight {
+    bool inUse = false;
+    std::map<uint32_t, double> lastLight;  // HostNow()
+  };
+  std::map<std::string, DeviceLight> deviceLight_;
+  // Has it where it is now: placed this session, Settling, or the room isn't Stale and the base isn't turned in it.
+  // A frozen map claims every base it has.
+  bool Claims(const Room& room, uint32_t serial) const;
   int VisibleIn(const Room& room, double now) const;
-  // Switches to the room containing serial that's most visible, unless the active room has it or is visible.
+  // A device in use has light from some base: the room goes by such devices' votes, not by VisibleIn.
+  bool Voting(double now) const;
+  // Devices in use with light from more bases only room claims than bases only against (if given) claims. A
+  // station both rooms have counts for neither; one only the other room has yet (seeing into both) is outnumbered.
+  int Votes(const Room& room, const Room* against, double now) const;
+  // Voted for, or (no device voting) visible.
+  bool Present(const Room& room, double now) const;
+  // Switches to a room claiming serial: with devices voting, one more of them vote for than for the active
+  // room; else the most visible one, once the active room isn't visible.
   bool SwitchRoomFor(uint32_t serial, double now);
+  // SwitchRoomFor, else a new room when serial is a station no room claims and the active room shows nothing.
+  void ChooseRoomFor(uint32_t serial, double now);
   std::set<uint32_t> conflictedBases_;
   std::map<std::string, double> lastObservation_;
   std::map<uint32_t, Bluetooth> bluetooth_;

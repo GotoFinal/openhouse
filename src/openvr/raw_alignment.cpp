@@ -15,6 +15,8 @@ bool RawAlignment::Load(const std::string& path, std::string* error) {
 }
 bool RawAlignment::LoadText(const std::string& lighthousedb, std::string* error) {
   reference_ = {};
+  // SteamVR's poses as they are: never re-levelled, and no base left out for being off its accelerometer.
+  reference_.SetFrozen(true);
   anchor_ = 0; roomId_.clear(); rawFromWorld_.setIdentity();
   levelDecided_ = false; levelFix_.setIdentity(); decided_.clear();
   levelRoom_ = {}; levelPendingUp_.setZero(); levelConfirmAt_ = -1; levelNow_ = false;

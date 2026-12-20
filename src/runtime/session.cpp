@@ -1460,6 +1460,7 @@ void SessionImpl::Process(const DeviceId& id, Device& d) {
   if (newIdentity) PushIdentities();
   for (const auto& [config, dynamic] : decoded) ObserveBaseConfig(id, config, dynamic);
   room_.SetClock(now_);
+  d.tracker->SetCharging(d.info.charging);
   d.tracker->Process();
   if (!options_.replayHostHead.empty()) {
     auto& h = options_.replayHostHead;
@@ -1969,7 +1970,8 @@ bool SessionImpl::SolveDue() const {
   if (!room_.Active() || !room_.Origin()) return false;
   // Locating a seen base quickly matters most; refinement can be slower.
   bool missing = false;
-  for (const auto& [serial, b] : bases_) missing |= b.seen && !room_.Conflicted(serial) && !room_.Base(serial);
+  for (const auto& [serial, b] : bases_)
+    missing |= b.seen && !room_.Conflicted(serial) && !room_.Base(serial) && !room_.ClaimedElsewhere(serial);
   return now_ - lastSolve_ >= (missing ? 0.1 : solveInterval_);
 }
 
@@ -2067,7 +2069,7 @@ void SessionImpl::ApplySolve(const RoomSolveOutput& out) {
   for (const auto& [serial, b] : out.bases)
     if (serial != origin && serial != gauge && b.keyframes > 0)
       room_.ApplySolved(serial, b.worldFromBase, b.positionVariance, b.rotationVariance, b.keyframes, b.rms, b.fresh,
-                          b.devices, b.span);
+                          b.devices, b.span, b.linkedDevices, b.linkedSeconds);
   CollectLogs(nullptr);
 }
 

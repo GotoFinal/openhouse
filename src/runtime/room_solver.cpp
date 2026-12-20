@@ -573,10 +573,14 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
   std::map<uint32_t, std::pair<double, int>> fit;
   std::map<uint32_t, int> samples, fresh;
   std::map<uint32_t, std::map<std::string, std::pair<double, double>>> when;  // base -> device -> time range
+  std::map<uint32_t, std::map<std::string, std::set<long long>>> linkedSeconds;  // base -> device -> whole seconds
   for (size_t i = 0; i < kfs.size(); ++i) {
     if (!use[i] || rms[i] < 0) continue;
-    for (const auto& [base, s] : kfs[i].k->samples) {
+    const auto& seen = kfs[i].k->samples;
+    for (const auto& [base, s] : seen) {
       if (!bases.count(base)) continue;
+      if (std::ranges::any_of(seen, [&](const auto& other) { return other.first != base && in.known.contains(other.first); }))
+        linkedSeconds[base][kfs[i].k->device].insert(static_cast<long long>(std::floor(kfs[i].k->time)));
       auto [range, added] = when[base].try_emplace(kfs[i].k->device, kfs[i].k->time, kfs[i].k->time);
       range->second.first = std::min(range->second.first, kfs[i].k->time);
       range->second.second = std::max(range->second.second, kfs[i].k->time);
@@ -599,6 +603,9 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
     sb.fresh = fresh[base];
     sb.devices = int(when[base].size());
     for (const auto& [device, range] : when[base]) sb.span = std::max(sb.span, range.second - range.first);
+    const auto& linked = linkedSeconds[base];
+    sb.linkedDevices = int(linked.size());
+    for (const auto& [device, seconds] : linked) sb.linkedSeconds = std::max(sb.linkedSeconds, int(seconds.size()));
     sb.rms = sb.keyframes ? std::sqrt(fit[base].first / sb.keyframes) : 0;
     // The covariance takes every sample as independent at kSigma. They are not: the
     // samples of a keyframe share its device pose errors (the filter's motion over the
