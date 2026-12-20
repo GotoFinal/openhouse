@@ -1660,6 +1660,7 @@ class Provider : public IServerTrackedDeviceProvider {
     alignment_ = {};
     setUpAlignment_ = {};
     trimLogged_.clear();
+    levelFixLogged_.clear();
     setUpUniverses_.clear();
     roomFrame_ = {};
     writtenUniverse_.clear();
@@ -2162,8 +2163,15 @@ class Provider : public IServerTrackedDeviceProvider {
   std::string referencePath_;
   lh::openvr::RawAlignment setUpAlignment_;  // SteamVR's universes with Room Setup done
   std::set<std::pair<const lh::openvr::RawAlignment*, int>> trimLogged_;
+  std::set<std::pair<const lh::openvr::RawAlignment*, int>> levelFixLogged_;
   // Once a session per alignment: how far SteamVR's level was from ours (it glides to ours).
   void LogLevelTrim(const lh::openvr::RawAlignment& a) {
+    if (a.LevelFixDegrees() >= 0 && !a.RoomId().empty() && levelFixLogged_.insert({&a, a.LevelFixDecisions()}).second) {
+      char text[200];
+      std::snprintf(text, sizeof text, "SteamVR's universe %s is %.2f deg off level in room %s (its stations moved since): levelled at once",
+                    a.RoomId().c_str(), a.LevelFixDegrees(), snapshot_.roomId.c_str());
+      Log(text);
+    }
     if (a.LevelTrimDegrees() < 0 || a.RoomId().empty() || !trimLogged_.insert({&a, a.LevelTrimDecisions()}).second) return;
     char text[160];
     std::snprintf(text, sizeof text, "SteamVR's universe %s is %.2f deg off level: levelling it to our room", a.RoomId().c_str(),

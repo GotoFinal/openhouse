@@ -356,12 +356,63 @@ TEST(RawAlignment, LevelsAgainAfterARoomReset) {
   snapshot.levelSettled = false;
   const Eigen::Quaterniond turn(Eigen::AngleAxisd(0.026, Eigen::Vector3d::UnitZ()));
   snapshot.bases[0].worldFromBase.orientation = {turn.w(), turn.x(), turn.y(), turn.z()};
-  for (int i = 0; i < 50; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
-  EXPECT_GT(tilt(), 0.02) << "the old room's trim, until the new level settles";
+  snapshot.hostTime += 0.1;
+  ASSERT_TRUE(alignment.Update(snapshot));
+  double last = tilt();
+  for (int i = 0; i < 50; ++i) {
+    snapshot.hostTime += 0.1;
+    ASSERT_TRUE(alignment.Update(snapshot));
+    EXPECT_LE(std::abs(tilt() - last), 0.5 * 0.0175 * 0.1 + 1e-9);
+    last = tilt();
+  }
+  EXPECT_LT(tilt(), 1e-6) << "glided to the new room's level while it is learned";
+  const Eigen::Quaterniond passing(Eigen::AngleAxisd(0.28, Eigen::Vector3d::UnitX()));
+  snapshot.bases[0].worldFromBase.orientation = {passing.w(), passing.x(), passing.y(), passing.z()};
+  for (int i = 0; i < 5; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  snapshot.bases[0].worldFromBase.orientation = {turn.w(), turn.x(), turn.y(), turn.z()};
+  snapshot.hostTime += 0.1;
+  ASSERT_TRUE(alignment.Update(snapshot));
+  EXPECT_LT(tilt(), 1e-6) << "a passing 16 deg level isn't followed";
   snapshot.levelSettled = true;
   for (int i = 0; i < 100; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
   EXPECT_LT(tilt(), 1e-6) << "levelled to the new room";
   EXPECT_EQ(alignment.LevelTrimDecisions(), 2);
+}
+
+// After a reset onto a level too far off to follow, the old room's trim doesn't stay: the frame is SteamVR's
+// own, as a fresh session would have it, until the new level is decided.
+TEST(RawAlignment, ARoomResetTooFarOffToFollowDropsTheOldTrim) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign6-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  {
+    std::ofstream f(path);
+    f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.035, "roll": 0.0},
+             "base_stations": [{"base_serial_number": 1,
+               "target_pose": {"pose": [0, 0, 0, 1, 1, 2, 3], "variance": 0}}]}],
+           "base_stations": [{"config": {"serialNumber": 1, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+             "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  }
+  lh::openvr::RawAlignment alignment, fresh;
+  std::string error;
+  ASSERT_TRUE(alignment.Load(path, &error)) << error;
+  ASSERT_TRUE(fresh.Load(path, &error)) << error;
+  std::filesystem::remove(path);
+  lh::SessionSnapshot snapshot;
+  snapshot.roomId = "room-a";
+  lh::BaseStationState base;
+  base.id = 1; base.known = base.seen = base.origin = true;
+  base.worldFromBase.orientation = {1, 0, 0, 0};
+  snapshot.bases.push_back(base);
+  snapshot.levelSettled = true;
+  for (int i = 0; i <= 100; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  ASSERT_NEAR(alignment.LevelTrimDegrees(), 2.0, 0.1);
+
+  snapshot.roomId = "room-b";
+  snapshot.levelSettled = false;
+  const Eigen::Quaterniond turn(Eigen::AngleAxisd(0.07, Eigen::Vector3d::UnitZ()));
+  snapshot.bases[0].worldFromBase.orientation = {turn.w(), turn.x(), turn.y(), turn.z()};
+  for (int i = 0; i < 300; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  ASSERT_TRUE(fresh.Update(snapshot));
+  EXPECT_TRUE(alignment.RawFromWorld().isApprox(fresh.RawFromWorld(), 1e-9));
 }
 
 // A level read at a passing moment (after a room reset: 16.5 deg, while the new room agreed with the old one to
@@ -412,6 +463,105 @@ TEST(RawAlignment, ALargeLevelIsTakenOnlyWhenASecondLookAgrees) {
   for (int i = 0; i < 300; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
   EXPECT_NEAR(alignment.LevelTrimDegrees(), 4.01, 0.05);
   EXPECT_LT(tilt(), 1e-6);
+}
+
+// Walking into another room of the same universe, whose stations were moved since SteamVR saw them: its
+// anchor is 23 deg off SteamVR's level. Taken at once after the second look, not glided in after the new
+// room's level settles.
+TEST(RawAlignment, AnotherRoomGrosslyOffIsLevelledOnceASecondLookAgrees) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign6-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  {
+    std::ofstream f(path);
+    f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.0, "roll": 0.0},
+             "base_stations": [{"base_serial_number": 1,
+               "target_pose": {"pose": [0, 0, 0, 1, 1, 2, 3], "variance": 0}}]}],
+           "base_stations": [{"config": {"serialNumber": 1, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+             "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  }
+  lh::openvr::RawAlignment alignment;
+  std::string error;
+  ASSERT_TRUE(alignment.Load(path, &error)) << error;
+  std::filesystem::remove(path);
+  lh::SessionSnapshot snapshot;
+  snapshot.roomId = "room-a";
+  lh::BaseStationState base;
+  base.id = 1; base.known = base.seen = base.origin = true;
+  base.worldFromBase.orientation = {1, 0, 0, 0};
+  snapshot.bases.push_back(base);
+  snapshot.levelSettled = true;
+  const auto tilt = [&] { return std::acos(std::clamp((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), -1.0, 1.0)); };
+  for (int i = 0; i <= 50; ++i) { snapshot.hostTime = 0.1 * i; ASSERT_TRUE(alignment.Update(snapshot)); }
+  ASSERT_LT(tilt(), 1e-6);
+  EXPECT_LT(alignment.LevelFixDegrees(), 0);
+  snapshot.roomId = "room-b";
+  snapshot.levelSettled = false;
+  const Eigen::Quaterniond off(Eigen::AngleAxisd(0.40, Eigen::Vector3d::UnitZ()));
+  snapshot.bases[0].worldFromBase.orientation = {off.w(), off.x(), off.y(), off.z()};
+  for (int i = 0; i < 50; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_GT(tilt(), 0.39) << "until the second look";
+  for (int i = 0; i < 60; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_LT(tilt(), 1e-6) << "level, with the new room's own level still unsettled";
+  EXPECT_NEAR(alignment.LevelFixDegrees(), 22.9, 0.1);
+  snapshot.levelSettled = true;
+  for (int i = 0; i < 300; ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  EXPECT_LT(tilt(), 1e-6) << "the trim decided after it finds nothing left";
+  EXPECT_NEAR(alignment.LevelTrimDegrees(), 0.0, 1e-6);
+}
+
+// Walking back and forth between two rooms of a universe whose rooms need different levels: each room's is
+// taken again at once, and a third room whose own level has settled is levelled after a one-second look.
+TEST(RawAlignment, RoomsEnteredAgainKeepTheirLevel) {
+  const auto path = (std::filesystem::temp_directory_path() / ("lh-test-rawalign8-" + std::to_string(lh::platform::ProcessId()) + ".json")).string();
+  {
+    std::ofstream f(path);
+    f << R"({"known_universes": [{"id": "77", "tilt": {"pitch": 0.0, "roll": 0.0},
+             "base_stations": [{"base_serial_number": 1,
+               "target_pose": {"pose": [0, 0, 0, 1, 1, 2, 3], "variance": 0}}]}],
+           "base_stations": [{"config": {"serialNumber": 1, "baseCalibration": [0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+             "dynamic_states": [{"dynamic_state": {"reset_count": 1}}]}]})";
+  }
+  lh::openvr::RawAlignment alignment;
+  std::string error;
+  ASSERT_TRUE(alignment.Load(path, &error)) << error;
+  std::filesystem::remove(path);
+  lh::SessionSnapshot snapshot;
+  lh::BaseStationState base;
+  base.id = 1; base.known = base.seen = base.origin = true;
+  snapshot.bases.push_back(base);
+  const auto tilt = [&] { return std::acos(std::clamp((alignment.RawFromWorld().rotation() * Eigen::Vector3d::UnitY()).y(), -1.0, 1.0)); };
+  const auto enter = [&](const char* room, double angle, bool settled) {
+    snapshot.roomId = room;
+    snapshot.levelSettled = settled;
+    const Eigen::Quaterniond q(Eigen::AngleAxisd(angle, Eigen::Vector3d::UnitZ()));
+    snapshot.bases[0].worldFromBase.orientation = {q.w(), q.x(), q.y(), q.z()};
+  };
+  const auto run = [&](double seconds) {
+    for (int i = 0; i < int(seconds * 10 + 0.5); ++i) { snapshot.hostTime += 0.1; ASSERT_TRUE(alignment.Update(snapshot)); }
+  };
+  enter("room-a", 0.0, true);
+  run(5);
+  ASSERT_LT(tilt(), 1e-6);
+  enter("room-b", 0.40, false);
+  run(11);
+  ASSERT_LT(tilt(), 1e-6);
+  ASSERT_EQ(alignment.LevelFixDecisions(), 1);
+  for (int walk = 0; walk < 2; ++walk) {
+    enter("room-a", 0.0, true);
+    run(0.1);
+    EXPECT_LT(tilt(), 1e-6) << "back in room a, walk " << walk;
+    run(5);
+    enter("room-b", 0.40, false);
+    run(0.1);
+    EXPECT_LT(tilt(), 1e-6) << "back in room b, walk " << walk;
+    run(5);
+  }
+  EXPECT_EQ(alignment.LevelFixDecisions(), 1);
+  enter("room-c", -0.30, true);
+  run(0.5);
+  EXPECT_GT(tilt(), 0.2) << "before its second look";
+  run(1);
+  EXPECT_LT(tilt(), 1e-6);
+  EXPECT_EQ(alignment.LevelFixDecisions(), 2);
 }
 
 // openhouse-level: the frame takes our room's level on the next update, before our level has settled;
