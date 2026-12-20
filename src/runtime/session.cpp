@@ -1979,7 +1979,10 @@ RoomSolveInput SessionImpl::SolveInput() {
   RoomSolveInput in;
   in.keyframes = keyframes_.All();
   in.fresh = std::min(addedKeyframes_, int(in.keyframes.size()));
-  for (const auto& b : room_.Bases()) in.known[b.serial] = b.worldFromBase;
+  for (const auto& b : room_.Bases()) {
+    in.known[b.serial] = b.worldFromBase;
+    if (b.relearn) in.relearning.insert(b.serial);
+  }
   // A knocked origin is relearned against another placed base, held fixed meanwhile.
   in.origin = room_.OriginRelearning() && room_.OriginGauge() ? room_.OriginGauge() : room_.Origin();
   // An origin off this session (a room with a station that's elsewhere or unplugged now):

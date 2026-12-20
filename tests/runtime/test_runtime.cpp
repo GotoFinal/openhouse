@@ -3135,6 +3135,73 @@ TEST(RoomSolver, RecoversPerturbedBaseFromSimulatedSweeps) {
   ASSERT_TRUE(outApart.ok) << outApart.summary;
   ASSERT_TRUE(outApart.bases.count(2));
   EXPECT_EQ(outApart.bases.at(2).linkedSeconds, int(in.keyframes.size()) - alone);
+  // A third base where A is, seen with B only.
+  RoomSolveInput behind = in;
+  behind.known[3] = worldFromA;
+  behind.calibration[3] = calA;
+  for (auto& kf : behind.keyframes) {
+    if (static_cast<int>(kf->time) % 2) continue;
+    auto copy = std::make_shared<Keyframe>(*kf);
+    copy->samples[3] = std::move(copy->samples[1]);
+    copy->samples.erase(1);
+    copy->primary = 3;
+    kf = copy;
+  }
+  // And with A once, by light that isn't the third base's: B's, on sensors facing away from it.
+  auto stray = std::make_shared<Keyframe>(*in.keyframes[1]);
+  stray->samples[3] = std::move(stray->samples[2]);
+  stray->samples.erase(2);
+  behind.keyframes.push_back(stray);
+  // Two more bases in keyframes that no pose of theirs fits: one seen with A and B, one with B only.
+  const auto withUnfitLight = [](const Keyframe& from, uint32_t base, uint32_t lightOf) {
+    auto kf = std::make_shared<Keyframe>(from);
+    auto& light = kf->samples[base] = kf->samples.at(lightOf);
+    for (size_t n = 0; n < light.size(); ++n) light[n].sample.angle += (n / 2) % 2 ? 0.2 : -0.2;  // per sensor
+    return kf;
+  };
+  behind.known[4] = worldFromA;
+  behind.calibration[4] = calA;
+  behind.known[5] = worldFromB;
+  behind.calibration[5] = calB;
+  for (size_t n : {1u, 3u, 5u}) {
+    behind.keyframes.push_back(withUnfitLight(*in.keyframes[n], 4, 1));
+    auto withB = withUnfitLight(*in.keyframes[n], 5, 2);
+    withB->samples.erase(1);
+    withB->primary = 2;
+    withB->primaryFromDevice = worldFromB.inverse() * withB->primaryFromDevice;
+    behind.keyframes.push_back(withB);
+  }
+  const auto outSettled = SolveRoom(behind);
+  ASSERT_TRUE(outSettled.ok) << outSettled.summary;
+  EXPECT_TRUE(outSettled.bases.contains(2));
+  EXPECT_TRUE(outSettled.bases.contains(3));
+  ASSERT_TRUE(outSettled.bases.contains(5));
+  EXPECT_EQ(outSettled.bases.at(5).keyframes, 0);
+  behind.relearning = {2};
+  const auto outBehind = SolveRoom(behind);
+  ASSERT_TRUE(outBehind.ok) << outBehind.summary;
+  EXPECT_TRUE(outBehind.bases.contains(2));
+  EXPECT_FALSE(outBehind.bases.contains(3));
+  ASSERT_TRUE(outBehind.bases.contains(4));
+  EXPECT_EQ(outBehind.bases.at(4).keyframes, 0);
+  EXPECT_EQ(outBehind.bases.at(4).rejected, 3);
+  EXPECT_FALSE(outBehind.bases.contains(5));
+  // Only B's keyframes left: with A out of view the solve holds the known bases where they are.
+  std::erase_if(behind.keyframes, [](const auto& kf) { return kf->samples.contains(1); });
+  const auto outFar = SolveRoom(behind);
+  ASSERT_TRUE(outFar.ok) << outFar.summary;
+  EXPECT_TRUE(outFar.bases.contains(3));
+}
+
+TEST(RoomSolver, BasesBehindOneBeingRelearnedAreNotTied) {
+  using Bases = std::set<uint32_t>;
+  const std::vector<Bases> chain{{3, 4}, {2, 3}, {1, 2}};
+  EXPECT_EQ(TiedBases(1, {}, chain), (Bases{1, 2, 3, 4}));
+  EXPECT_EQ(TiedBases(1, {2}, chain), (Bases{1, 2}));
+  EXPECT_EQ(TiedBases(1, {3}, chain), (Bases{1, 2, 3}));
+  EXPECT_EQ(TiedBases(1, {2}, {{3, 4}, {2, 3}, {1, 2}, {1, 3}}), (Bases{1, 2, 3, 4}));
+  EXPECT_EQ(TiedBases(1, {1}, {{1, 2}}), (Bases{1, 2}));
+  EXPECT_EQ(TiedBases(1, {}, {{2, 3}}), (Bases{1}));
 }
 
 }  // namespace

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ranges>
 #include <set>
 
 #include "tracking/lighthouse_model.hpp"
@@ -245,6 +246,24 @@ std::optional<Eigen::Isometry3d> Consensus(const std::vector<Eigen::Isometry3d>&
 
 }  // namespace
 
+std::set<uint32_t> TiedBases(uint32_t origin, const std::set<uint32_t>& relearning,
+                             const std::vector<std::set<uint32_t>>& seenTogether) {
+  std::set<uint32_t> tied{origin};
+  const auto holds = [&](uint32_t base) {
+    return tied.contains(base) && (base == origin || !relearning.contains(base));
+  };
+  for (bool grew = true; grew;) {
+    grew = false;
+    for (const auto& seen : seenTogether) {
+      if (std::ranges::none_of(seen, holds)) continue;
+      const size_t before = tied.size();
+      tied.insert(seen.begin(), seen.end());
+      grew |= tied.size() != before;
+    }
+  }
+  return tied;
+}
+
 RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
   const auto start = std::chrono::steady_clock::now();
   RoomSolveOutput out;
@@ -341,7 +360,9 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
   }
   std::vector<std::optional<AngleCost>> costs(firstSample.back());
   ceres::HuberLoss loss(kHuber);
+  std::vector<std::set<uint32_t>> solvedTogether;  // per keyframe: the bases whose light the last solve took from it
   auto solve = [&](const std::vector<char>& use, std::vector<double>* kfRms) {
+    solvedTogether.assign(kfs.size(), {});
     ceres::ProductManifold<ceres::QuaternionManifold, ceres::EuclideanManifold<3>> poseManifold;
     ceres::Problem::Options po;
     po.manifold_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
@@ -385,6 +406,7 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
           // Only a base with a residual is in the problem: one whose samples all failed the
           // facing gate isn't, and SetManifold on it was a fatal Ceres error (abort).
           used.insert(base);
+          solvedTogether[i].insert(base);
         }
       }
       if (!ids[i].empty()) {
@@ -620,6 +642,26 @@ RoomSolveOutput SolveRoom(const RoomSolveInput& in) {
     }
     total += fit[base].first;
     count += fit[base].second;
+  }
+  // Without the origin in view every known base is held fixed, and nothing hangs on a relearned one.
+  if (!in.relearning.empty() &&
+      std::ranges::any_of(solvedTogether, [&](const auto& seen) { return seen.contains(in.origin); })) {
+    const std::set<uint32_t> tied = TiedBases(in.origin, in.relearning, solvedTogether);
+    const auto holds = [&](uint32_t base) {
+      return tied.contains(base) && (base == in.origin || !in.relearning.contains(base));
+    };
+    // A base with every keyframe rejected has no solved pose to turn with another's. Its rejections are
+    // reported where a keyframe shows it with a base that holds: that one says it moved.
+    const auto rejectedWithOneThatHolds = [&](uint32_t base) {
+      return std::ranges::any_of(std::views::iota(size_t{0}, kfs.size()), [&](size_t i) {
+        const auto& seen = kfs[i].k->samples;
+        return !excluded[i] && seen.contains(base) && std::ranges::any_of(seen | std::views::keys, holds);
+      });
+    };
+    std::erase_if(out.bases, [&](const auto& solved) {
+      const auto& [base, sb] = solved;
+      return !tied.contains(base) && (sb.keyframes > 0 || !rejectedWithOneThatHolds(base));
+    });
   }
   out.rms = count ? std::sqrt(total / count) : 0;
   out.keyframesUsed = int(std::count(use.begin(), use.end(), 1));
